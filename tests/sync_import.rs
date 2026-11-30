@@ -574,3 +574,35 @@ fn format_3_import_keeps_legacy_dotfile_policy() {
         [".ivaldiignore", "a.txt"]
     );
 }
+
+/// Repository metadata in a Git tree is never imported, under either policy.
+#[test]
+fn import_never_brings_in_repository_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    ivaldi::forge::forge(dir.path()).unwrap();
+    let mut objects = HashMap::new();
+    let evil = add_blob(&mut objects, b"ref: refs/heads/evil\n");
+    let body = add_blob(&mut objects, b"body");
+    let meta = add_tree(&mut objects, &[("HEAD", &evil)]);
+    let mut data = Vec::new();
+    for (mode, name, sha) in [
+        ("40000", ".ivaldi", &meta),
+        ("40000", ".Git", &meta),
+        ("100644", "a.txt", &body),
+    ] {
+        data.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        data.extend_from_slice(&hex_decode(sha));
+    }
+    let root = git_object_id(GitObjectKind::Tree, &data);
+    objects.insert(
+        root.clone(),
+        GitObject {
+            kind: GitObjectKind::Tree,
+            data,
+        },
+    );
+    let commit = add_commit(&mut objects, &root, &[], "hostile");
+    let mut repo = Repo::open(dir.path()).unwrap();
+    import_fetch_result(&mut repo, &fetch_result("main", &commit, objects)).unwrap();
+    assert_eq!(imported_root_names(&repo, dir.path(), &commit), ["a.txt"]);
+}

@@ -1068,3 +1068,55 @@ fn fuse_keeps_exec_bits_and_symlinks() {
     assert!(is_exec("tool.sh"), "feat's exec bit lost in the merge");
     assert!(stdout(&ivaldi_ok(path, &["status"])).contains("clean"));
 }
+
+/// `chmod` with unchanged bytes is a change: status reports it, gather stages
+/// it, seal records it, a timeline switch keeps it while uncommitted, and a
+/// fuse carries it through.
+#[cfg(unix)]
+#[test]
+fn chmod_only_changes_are_tracked_sealed_and_shelved() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    forge_with_identity(path);
+    let chmod = |file: &str, mode| {
+        std::fs::set_permissions(path.join(file), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let is_exec = |file: &str| {
+        std::fs::metadata(path.join(file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111
+            != 0
+    };
+    std::fs::write(path.join("tool.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    seal_all(path, "init");
+
+    chmod("tool.sh", 0o755);
+    assert!(stdout(&ivaldi_ok(path, &["status"])).contains("modified"));
+    let gathered = stdout(&ivaldi_ok(path, &["gather", "tool.sh"]));
+    assert!(gathered.contains("modified: tool.sh"), "{gathered}");
+    ivaldi_ok(path, &["seal", "make tool executable"]);
+    assert!(stdout(&ivaldi_ok(path, &["status"])).contains("clean"));
+
+    // Uncommitted chmod survives a round trip through another timeline.
+    ivaldi_ok(path, &["timeline", "create", "side"]);
+    std::fs::write(path.join("side.txt"), "s\n").unwrap();
+    seal_all(path, "side");
+    ivaldi_ok(path, &["timeline", "switch", "main"]);
+    chmod("tool.sh", 0o644);
+    ivaldi_ok(path, &["timeline", "switch", "side"]);
+    assert!(is_exec("tool.sh"), "side has the sealed exec bit");
+    ivaldi_ok(path, &["timeline", "switch", "main"]);
+    assert!(!is_exec("tool.sh"), "main's uncommitted chmod -x came back");
+
+    // And a fuse carries it through.
+    ivaldi_ok(path, &["fuse", "side"]);
+    assert!(
+        !is_exec("tool.sh"),
+        "the fuse kept the uncommitted chmod -x"
+    );
+    assert!(path.join("side.txt").exists());
+}

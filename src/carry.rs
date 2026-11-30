@@ -60,6 +60,10 @@ pub enum Outcome {
     KeptDeletedByFuse,
     /// The user deleted a file the fuse changed. The fused version is kept.
     KeptChangedByFuse,
+    /// The fuse turned a parent directory of the user's file into a symlink.
+    /// Nothing is written through it (that would land outside the working
+    /// tree); the user's version is still in the snapshot.
+    BeyondFusedLink,
 }
 
 impl Outcome {
@@ -200,7 +204,27 @@ pub fn reapply(
         }
     };
     let old = tree_at(carry.head)?;
-    let new = tree_at(repo.get_timeline_head(&carry.timeline)?)?;
+    let new_head = repo.get_timeline_head(&carry.timeline)?;
+    let new = tree_at(new_head)?;
+    // Fused modes, and the paths whose content is carried: a mode entry for
+    // one of those rides along with it rather than being reported twice.
+    let new_modes = match new_head {
+        Some(idx) => {
+            let leaf = repo.get_leaf(idx)?.ok_or(SnapshotError::MissingHead(idx))?;
+            ws.list_tree_blobs(leaf.tree_root)?
+        }
+        None => BTreeMap::new(),
+    };
+    let content_paths: std::collections::BTreeSet<&str> = carry
+        .workspace_changes
+        .iter()
+        .filter_map(|change| match change {
+            WorkspaceChange::Modified { path, .. } | WorkspaceChange::Untracked { path, .. } => {
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
 
     let load = |hash: B3Hash| -> Result<Vec<u8>, SnapshotError> {
         Ok(store
@@ -218,7 +242,12 @@ pub fn reapply(
         let (path, outcome) = match change {
             WorkspaceChange::Modified { path, hash }
             | WorkspaceChange::Untracked { path, hash } => {
-                let full = repo.work_dir.join(path);
+                let Some(full) = crate::workspace::worktree_path(&repo.work_dir, path) else {
+                    report
+                        .outcomes
+                        .push((path.clone(), Outcome::BeyondFusedLink));
+                    continue;
+                };
                 let outcome = match (old.get(path), new.get(path)) {
                     (_, Some(fused)) if fused == hash => Outcome::AlreadyFused,
                     // The fuse left this path exactly as the user found it
@@ -275,11 +304,37 @@ pub fn reapply(
                 };
                 (path, outcome)
             }
+            WorkspaceChange::Mode { path, mode } => {
+                // A chmod is orthogonal to content: it lands on whatever the
+                // fuse (or the carried edit just above) left at the path.
+                let carried = content_paths.contains(path.as_str());
+                let full = crate::workspace::worktree_path(&repo.work_dir, path);
+                let Some(full) = full.filter(|full| fs::symlink_metadata(full).is_ok()) else {
+                    if carried {
+                        continue; // reported with its content
+                    }
+                    // The fuse removed the file (or put a link above it);
+                    // there is nothing to chmod.
+                    report.outcomes.push((path.clone(), Outcome::AlreadyFused));
+                    continue;
+                };
+                if !carried && new_modes.get(path).map(|&(_, m)| m) == Some(*mode) {
+                    (path, Outcome::AlreadyFused)
+                } else {
+                    crate::workspace::apply_mode(&full, *mode)?;
+                    if carried {
+                        continue;
+                    }
+                    (path, Outcome::Clean)
+                }
+            }
             WorkspaceChange::Deleted { path } => {
                 let outcome = match (old.get(path), new.get(path)) {
                     (_, None) => Outcome::AlreadyFused,
                     (base, fused) if base == fused => {
-                        let _ = fs::remove_file(repo.work_dir.join(path));
+                        if let Some(full) = crate::workspace::worktree_path(&repo.work_dir, path) {
+                            let _ = fs::remove_file(full);
+                        }
                         Outcome::Clean
                     }
                     _ => Outcome::KeptChangedByFuse,

@@ -2540,6 +2540,12 @@ fn collect_commit_order(
 /// was imported from (see `git_export::export_roots`) — but a new seal's tree,
 /// minted fresh, omits the dotfiles of every directory it touches.
 fn imported_entry_name(entry: &TreeEntry, verbatim: bool) -> Option<String> {
+    // Repository metadata is never imported, under either policy: git itself
+    // refuses `.git` entries, and a tracked `.ivaldi` would let a later
+    // checkout overwrite or delete this repository's own state.
+    if crate::ignore::is_reserved(&entry.name) {
+        return None;
+    }
     if verbatim {
         return Some(entry.name.clone());
     }
@@ -2669,7 +2675,12 @@ impl TreePlan<'_> {
         };
         let entries = parse_tree(&object.data)?;
         let mut height = 0usize;
-        for entry in entries.iter().filter(|e| is_tree_mode(&e.mode)) {
+        // A directory the import drops (repository metadata) is never planned:
+        // its contents are never fetched or translated.
+        for entry in entries
+            .iter()
+            .filter(|e| is_tree_mode(&e.mode) && !crate::ignore::is_reserved(&e.name))
+        {
             let child_path = if path_prefix.is_empty() {
                 entry.name.clone()
             } else {

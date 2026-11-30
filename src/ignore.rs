@@ -22,53 +22,95 @@ pub const DEFAULT_PATTERNS: &[&str] = &[".git/", ".svn/", ".hg/", ".fossil/", ".
 /// Auto-excluded files for security (always ignored regardless of .ivaldiignore).
 pub const SECURITY_PATTERNS: &[&str] = &[".env", ".env.*", ".venv", ".venv/"];
 
-/// Pre-compiled pattern cache for fast matching.
+/// One ignore rule, in file order. Git semantics where they are cheap to
+/// keep: the last matching rule wins, `!` re-includes, a leading `/` anchors
+/// the pattern to the root, and a trailing `/` matches directories only.
+struct Rule {
+    kind: RuleKind,
+    negated: bool,
+    anchored: bool,
+    dir_only: bool,
+}
+
+enum RuleKind {
+    Literal(String),
+    Glob(String),
+    /// `prefix**suffix`: anything under `prefix` whose basename matches `suffix`.
+    DoubleStar(String, String),
+}
+
+impl Rule {
+    fn parse(raw: &str) -> Option<Self> {
+        let (negated, rest) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        let (anchored, rest) = match rest.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let (dir_only, pattern) = match rest.strip_suffix('/') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        if pattern.is_empty() {
+            return None;
+        }
+        let kind = if let Some((prefix, suffix)) = pattern.split_once("**") {
+            RuleKind::DoubleStar(
+                prefix.trim_start_matches('/').to_string(),
+                suffix.trim_start_matches('/').to_string(),
+            )
+        } else if pattern.contains(['*', '?', '[']) {
+            RuleKind::Glob(pattern.to_string())
+        } else {
+            RuleKind::Literal(pattern.to_string())
+        };
+        Some(Self {
+            kind,
+            negated,
+            anchored,
+            dir_only,
+        })
+    }
+
+    /// Whether this rule names `path` itself. `is_dir` is `None` when the
+    /// caller doesn't know the entry's type; directory-only rules then match.
+    fn matches(&self, path: &str, is_dir: Option<bool>) -> bool {
+        if self.dir_only && is_dir == Some(false) {
+            return false;
+        }
+        let basename = path_basename(path);
+        match (&self.kind, self.anchored) {
+            (RuleKind::Literal(p), true) => path == p,
+            (RuleKind::Literal(p), false) => path == p || basename == p,
+            // Anchored: whole path, `*` never crossing a `/`.
+            (RuleKind::Glob(p), true) => {
+                p.split('/').count() == path.split('/').count()
+                    && p.split('/')
+                        .zip(path.split('/'))
+                        .all(|(p, s)| glob_match(p, s))
+            }
+            (RuleKind::Glob(p), false) => glob_match(p, path) || glob_match(p, basename),
+            (RuleKind::DoubleStar(prefix, suffix), _) => {
+                (prefix.is_empty() || path.starts_with(prefix.as_str()))
+                    && (suffix.is_empty() || glob_match(suffix, basename))
+            }
+        }
+    }
+}
+
+/// Pre-compiled ignore rules.
 pub struct PatternCache {
-    dir_patterns: Vec<String>,
-    glob_patterns: Vec<String>,
-    double_star_patterns: Vec<(String, String)>, // (prefix, suffix)
-    literal_patterns: Vec<String>,
+    rules: Vec<Rule>,
 }
 
 impl PatternCache {
-    /// Create a new cache from a list of patterns.
+    /// Create a new cache from patterns in file order (later ones win).
     pub fn new(patterns: &[&str]) -> Self {
-        let mut cache = Self {
-            dir_patterns: Vec::new(),
-            glob_patterns: Vec::new(),
-            double_star_patterns: Vec::new(),
-            literal_patterns: Vec::new(),
-        };
-
-        for &pattern in patterns {
-            // ponytail: a leading `/` anchors a pattern to the root in git;
-            // here it is dropped and the pattern matches at any depth (the
-            // matcher has no anchored kind). Over-ignoring a nested
-            // namesake beats never matching, and tracked files are never
-            // hidden by ignore rules anyway (`Workspace::scan_tracked`).
-            let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
-            if pattern.is_empty() {
-                continue;
-            }
-            if pattern.ends_with('/') {
-                cache
-                    .dir_patterns
-                    .push(pattern.trim_end_matches('/').to_string());
-            } else if pattern.contains("**") {
-                let parts: Vec<&str> = pattern.splitn(2, "**").collect();
-                if parts.len() == 2 {
-                    let prefix = parts[0].trim_start_matches('/').to_string();
-                    let suffix = parts[1].trim_start_matches('/').to_string();
-                    cache.double_star_patterns.push((prefix, suffix));
-                }
-            } else if pattern.contains('*') || pattern.contains('?') || pattern.contains('[') {
-                cache.glob_patterns.push(pattern.to_string());
-            } else {
-                cache.literal_patterns.push(pattern.to_string());
-            }
+        Self {
+            rules: patterns.iter().filter_map(|p| Rule::parse(p)).collect(),
         }
-
-        cache
     }
 
     /// Create a cache from owned string patterns.
@@ -77,112 +119,72 @@ impl PatternCache {
         Self::new(&refs)
     }
 
+    /// The last matching rule's verdict for `path` itself: `Some(true)`
+    /// excluded, `Some(false)` re-included, `None` no rule names it.
+    fn verdict(&self, path: &str, is_dir: Option<bool>) -> Option<bool> {
+        self.rules
+            .iter()
+            .rev()
+            .find(|rule| rule.matches(path, is_dir))
+            .map(|rule| !rule.negated)
+    }
+
+    /// Excluded by the rules: some parent directory is (nothing under an
+    /// excluded directory can be re-included, as in git), or the path is.
+    fn excluded(&self, path: &str, is_dir: Option<bool>) -> bool {
+        let mut end = 0;
+        while let Some(slash) = path[end..].find('/') {
+            end += slash;
+            if self.verdict(&path[..end], Some(true)) == Some(true) {
+                return true;
+            }
+            end += 1;
+        }
+        self.verdict(path, is_dir) == Some(true)
+    }
+
+    /// Dotfile and security policy, which no rule overrides.
+    fn policy(path: &str) -> Option<bool> {
+        let basename = path_basename(path);
+        if basename == ".ivaldiignore" {
+            Some(false)
+        } else if basename.starts_with('.') || is_security_blocked(path) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     /// Check if a file path should be ignored.
     /// `.ivaldiignore` itself is never ignored.
     pub fn is_ignored(&self, path: &str) -> bool {
-        let basename = path_basename(path);
-
-        // .ivaldiignore is never ignored
-        if basename == ".ivaldiignore" {
-            return false;
-        }
-
-        // Auto-exclude dotfiles (basename starts with '.')
-        if basename.starts_with('.') {
-            return true;
-        }
-
-        // Literal match (full path or basename)
-        for pattern in &self.literal_patterns {
-            if path == pattern || basename == pattern {
-                return true;
-            }
-        }
-
-        // Security pattern match (basename with glob)
-        for &sec_pattern in SECURITY_PATTERNS {
-            if sec_pattern.contains('*') || sec_pattern.contains('?') {
-                if glob_match(sec_pattern, basename) {
-                    return true;
-                }
-            } else if sec_pattern.ends_with('/') {
-                let dir = sec_pattern.trim_end_matches('/');
-                if path == dir || path.starts_with(&format!("{}/", dir)) || basename == dir {
-                    return true;
-                }
-            } else if basename == sec_pattern || path == sec_pattern {
-                return true;
-            }
-        }
-
-        // Directory patterns
-        for dir_pattern in &self.dir_patterns {
-            if path.starts_with(&format!("{}/", dir_pattern))
-                || path == dir_pattern.as_str()
-                || basename == dir_pattern.as_str()
-            {
-                return true;
-            }
-        }
-
-        // Glob patterns (no **)
-        for pattern in &self.glob_patterns {
-            if glob_match(pattern, path) || glob_match(pattern, basename) {
-                return true;
-            }
-        }
-
-        // Double-star patterns
-        for (prefix, suffix) in &self.double_star_patterns {
-            if !prefix.is_empty() && !path.starts_with(prefix.as_str()) {
-                continue;
-            }
-            if suffix.is_empty() {
-                if prefix.is_empty() {
-                    return true; // "**" matches everything
-                }
-                return true; // "prefix/**" matches anything under prefix
-            }
-            // Match suffix against basename
-            if glob_match(suffix, basename) {
-                return true;
-            }
-        }
-
-        false
+        Self::policy(path).unwrap_or_else(|| self.excluded(path, None))
     }
 
-    /// Check if a directory should be skipped during traversal.
+    /// Check if a directory should be pruned from scanning entirely.
     pub fn is_dir_ignored(&self, dir_path: &str) -> bool {
-        let basename = path_basename(dir_path);
-
-        for pattern in &self.literal_patterns {
-            if dir_path == pattern || basename == pattern {
-                return true;
-            }
-        }
-
-        for dir_pattern in &self.dir_patterns {
-            if dir_path == dir_pattern.as_str()
-                || dir_path.starts_with(&format!("{}/", dir_pattern))
-                || basename == dir_pattern.as_str()
-            {
-                return true;
-            }
-        }
-
-        // Security directory patterns
-        for &sec_pattern in SECURITY_PATTERNS {
-            if sec_pattern.ends_with('/') {
-                let dir = sec_pattern.trim_end_matches('/');
-                if dir_path == dir || basename == dir {
-                    return true;
-                }
-            }
-        }
-
-        false
+        security_dir(dir_path) || self.excluded(dir_path, Some(true))
     }
+
+    /// [`Self::is_ignored`] for a file reached by a walk that has already
+    /// pruned every excluded parent: only the file's own rules are checked.
+    pub(crate) fn is_walked_file_ignored(&self, path: &str) -> bool {
+        Self::policy(path).unwrap_or_else(|| self.verdict(path, Some(false)) == Some(true))
+    }
+
+    /// [`Self::is_dir_ignored`] for a directory reached by such a walk.
+    pub(crate) fn is_walked_dir_ignored(&self, dir_path: &str) -> bool {
+        security_dir(dir_path) || self.verdict(dir_path, Some(true)) == Some(true)
+    }
+}
+
+/// A security-blocked directory (`.venv`), pruned whatever the rules say.
+fn security_dir(dir_path: &str) -> bool {
+    let basename = path_basename(dir_path);
+    SECURITY_PATTERNS.iter().any(|sec| {
+        sec.strip_suffix('/')
+            .is_some_and(|dir| dir_path == dir || basename == dir)
+    })
 }
 
 /// Load patterns from a `.ivaldiignore` file.
@@ -209,23 +211,21 @@ fn read_patterns(ignore_file: &Path) -> Vec<String> {
 /// .gitignore + security patterns.
 ///
 /// `.gitignore` is honored because repositories imported at format 4 keep it
-/// under its own name (see `git_remote::imported_entry_name`). Its `!`
-/// re-include lines are skipped: the matcher has no negation, and a
-/// re-included file that is tracked stays visible regardless.
+/// under its own name (see `git_remote::imported_entry_name`). Rules apply in
+/// order, `.ivaldiignore` first, so a `.gitignore` rule can override it.
 pub fn load_pattern_cache(work_dir: &Path) -> PatternCache {
     let mut all: Vec<String> = DEFAULT_PATTERNS.iter().map(|s| s.to_string()).collect();
     all.extend(load_patterns(work_dir));
-    all.extend(
-        read_patterns(&work_dir.join(".gitignore"))
-            .into_iter()
-            .filter(|p| !p.starts_with('!')),
-    );
+    all.extend(read_patterns(&work_dir.join(".gitignore")));
     PatternCache::from_strings(&all)
 }
 
 /// Check if a path matches a security-blocked pattern (`.env`, `.env.*`, `.venv`).
 /// This is a standalone check usable without a `PatternCache` instance.
 pub fn is_security_blocked(path: &str) -> bool {
+    if is_reserved(path) {
+        return true;
+    }
     let basename = path_basename(path);
     for &sec_pattern in SECURITY_PATTERNS {
         if sec_pattern.contains('*') || sec_pattern.contains('?') {
@@ -247,6 +247,14 @@ pub fn is_security_blocked(path: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Whether `path` lies under a repository's own metadata: a `.ivaldi` or
+/// `.git` component, in any case (case-insensitive filesystems). Such paths
+/// are never tracked, and never written, read or removed in a working tree.
+pub fn is_reserved(path: &str) -> bool {
+    path.split('/')
+        .any(|c| c.eq_ignore_ascii_case(".ivaldi") || c.eq_ignore_ascii_case(".git"))
+}
 
 fn path_basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -454,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn gitignore_is_honored_without_negations() {
+    fn gitignore_is_honored_with_negations() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join(".gitignore"),
@@ -464,10 +472,70 @@ mod tests {
         let cache = load_pattern_cache(dir.path());
         assert!(cache.is_dir_ignored("node_modules"));
         assert!(cache.is_ignored("x.tmp"));
-        // No negation support: the re-include is skipped, so an untracked
-        // keep.tmp stays ignored (a tracked one is never hidden).
-        assert!(cache.is_ignored("keep.tmp"));
+        assert!(!cache.is_ignored("keep.tmp"), "a later ! re-includes");
         assert!(!cache.is_ignored("src/lib.rs"));
+    }
+
+    #[test]
+    fn anchored_patterns_match_only_at_the_root() {
+        let cache = PatternCache::new(&["/vendor", "/*.log"]);
+        assert!(cache.is_dir_ignored("vendor"));
+        assert!(cache.is_ignored("vendor/lib.rs"));
+        assert!(!cache.is_dir_ignored("pkg/vendor"));
+        assert!(!cache.is_ignored("pkg/vendor/patch.rs"));
+        assert!(cache.is_ignored("debug.log"));
+        assert!(
+            !cache.is_ignored("logs/debug.log"),
+            "anchored * stays in one segment"
+        );
+    }
+
+    #[test]
+    fn whitelist_ignore_file_keeps_only_what_it_reincludes() {
+        let cache = PatternCache::new(&["/*", "!/src/", "!/Cargo.toml"]);
+        assert!(cache.is_ignored("README.md"));
+        assert!(cache.is_dir_ignored("target"));
+        assert!(!cache.is_ignored("Cargo.toml"));
+        assert!(!cache.is_dir_ignored("src"));
+        assert!(!cache.is_ignored("src/main.rs"));
+        // Walk-style checks agree once parents are known to be included.
+        assert!(!cache.is_walked_dir_ignored("src"));
+        assert!(!cache.is_walked_file_ignored("src/main.rs"));
+        assert!(cache.is_walked_file_ignored("README.md"));
+    }
+
+    #[test]
+    fn nothing_under_an_excluded_directory_is_reincluded() {
+        let cache = PatternCache::new(&["build/", "!build/keep.txt"]);
+        assert!(
+            cache.is_ignored("build/keep.txt"),
+            "as in git: the parent is excluded"
+        );
+        assert!(cache.is_ignored("a/build/out.o"));
+        let later_wins = PatternCache::new(&["*.log", "!important.log", "important.log"]);
+        assert!(later_wins.is_ignored("important.log"));
+    }
+
+    #[test]
+    fn repository_metadata_is_reserved_at_any_depth_and_case() {
+        for path in [
+            ".ivaldi/HEAD",
+            ".IVALDI/FORMAT",
+            ".git/config",
+            "sub/.Git/x",
+            ".git",
+        ] {
+            assert!(is_reserved(path), "{path}");
+            assert!(is_security_blocked(path), "{path}");
+        }
+        for path in [
+            ".github/workflows/ci.yml",
+            ".gitignore",
+            ".gitattributes",
+            "ivaldi/x",
+        ] {
+            assert!(!is_reserved(path), "{path}");
+        }
     }
 
     #[test]

@@ -210,6 +210,7 @@ fn encode(snapshot: &Snapshot) -> String {
                 format!("untracked {} {}", hash, path)
             }
             WorkspaceChange::Deleted { path } => format!("deleted {}", path),
+            WorkspaceChange::Mode { path, mode } => format!("mode {:o} {}", mode, path),
         });
     }
     // Written last, checked on load: a snapshot cut short by a crash must
@@ -269,6 +270,13 @@ fn decode(id: u64, content: &str) -> Result<Snapshot, SnapshotError> {
         } else if let Some(rest) = line.strip_prefix("deleted ") {
             snapshot.workspace_changes.push(WorkspaceChange::Deleted {
                 path: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix("mode ") {
+            let (mode, path) = rest.split_once(' ').ok_or_else(malformed)?;
+            let mode = u32::from_str_radix(mode, 8).map_err(|_| malformed())?;
+            snapshot.workspace_changes.push(WorkspaceChange::Mode {
+                path: path.to_string(),
+                mode,
             });
         } else if !line.is_empty() {
             // Unlike a shelf, a snapshot is restored *over* the user's
@@ -428,6 +436,10 @@ mod tests {
                 },
                 WorkspaceChange::Deleted {
                     path: "old.txt".to_string(),
+                },
+                WorkspaceChange::Mode {
+                    path: "run me.sh".to_string(),
+                    mode: crate::fsmerkle::MODE_EXEC,
                 },
             ],
         }

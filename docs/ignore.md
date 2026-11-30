@@ -16,7 +16,14 @@ Controls which files are excluded from version control. Supports glob patterns, 
 | `node_modules` | Literal: exact name match |
 | `file[0-9].txt` | Character class: `file0.txt` through `file9.txt` |
 | `test?.txt` | Single char wildcard: `test1.txt`, `testA.txt` |
+| `/vendor` | Anchored: only `vendor` at the root, not `pkg/vendor` |
+| `!keep.log` | Re-include something an earlier rule excluded |
 | `# comment` | Comment line (ignored) |
+
+Rules apply in order and the last match wins, as in git. A path under an
+excluded directory cannot be re-included, so a whitelist like
+`/*` then `!/src/` keeps only `src/`. An anchored `*` stays within one path
+segment.
 
 ## Auto-Excluded (Security)
 
@@ -50,8 +57,7 @@ surprises users coming from git:
   gathered explicitly (`ivaldi gather link`). `gather .` still skips untracked
   symlinks; once tracked, a symlink is reported and re-gathered like any
   other tracked file.
-- **`.gitignore` is read too.** Its patterns apply alongside `.ivaldiignore`;
-  `!` re-include lines are skipped, and a leading `/` matches at any depth.
+- **`.gitignore` is read too.** Its rules apply after `.ivaldiignore`'s.
 
 ## Temporary Exclusion: `ivaldi skip`
 

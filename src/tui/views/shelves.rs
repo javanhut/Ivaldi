@@ -26,16 +26,7 @@ struct ShelfSummary {
 
 impl ShelfSummary {
     fn from(shelf: &Shelf) -> Self {
-        let mut modified = 0;
-        let mut untracked = 0;
-        let mut deleted = 0;
-        for c in &shelf.workspace_changes {
-            match c {
-                WorkspaceChange::Modified { .. } => modified += 1,
-                WorkspaceChange::Untracked { .. } => untracked += 1,
-                WorkspaceChange::Deleted { .. } => deleted += 1,
-            }
-        }
+        let (modified, untracked, deleted) = crate::shelf::change_counts(&shelf.workspace_changes);
         Self {
             timeline: shelf.timeline.clone(),
             created_at: shelf.created_at,
@@ -257,6 +248,7 @@ impl TabView for ShelvesView {
                     WorkspaceChange::Modified { path, .. } => ("M", path),
                     WorkspaceChange::Untracked { path, .. } => ("U", path),
                     WorkspaceChange::Deleted { path } => ("D", path),
+                    WorkspaceChange::Mode { path, .. } => ("X", path),
                 };
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {} ", tag), theme.help_key),

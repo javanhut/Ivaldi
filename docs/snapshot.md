@@ -53,8 +53,14 @@ head 412
 modified <blake3_hash> crates/comp/huginn-comp/src/state.rs
 untracked <blake3_hash> notes.txt
 deleted old.rs
+mode 100755 scripts/deploy.sh
 end
 ```
+
+A `mode <octal> <path>` line records a tree mode a plain restore would not
+reproduce: a `chmod` with unchanged bytes, an executable or edited symlink
+alongside new content. It is applied after the path's content, so a symlink is
+re-linked from its stored target text. Shelves use the same line.
 
 The trailing `end` is checked on load. A snapshot is restored *over* the
 user's files, so one that is truncated or has a line that cannot be read is

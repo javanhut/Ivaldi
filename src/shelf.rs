@@ -25,12 +25,41 @@ use crate::hash::B3Hash;
 ///
 /// `Modified` and `Untracked` carry a hash because the content lives in the
 /// CAS and must be re-applied on switch-back. `Deleted` only needs the path
-/// because the tip tree itself supplies the original bytes.
+/// because the tip tree itself supplies the original bytes. `Mode` is the
+/// tree mode (exec bit, symlink) the path had; it follows any content change
+/// for the same path and is applied after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceChange {
     Modified { path: String, hash: B3Hash },
     Untracked { path: String, hash: B3Hash },
     Deleted { path: String },
+    Mode { path: String, mode: u32 },
+}
+
+/// `(modified, untracked, deleted)` path counts for a list of changes. A
+/// mode entry counts as a modification only when its path has no content
+/// change of its own.
+pub fn change_counts(changes: &[WorkspaceChange]) -> (usize, usize, usize) {
+    let content: std::collections::BTreeSet<&str> = changes
+        .iter()
+        .filter_map(|c| match c {
+            WorkspaceChange::Modified { path, .. } | WorkspaceChange::Untracked { path, .. } => {
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut counts = (0, 0, 0);
+    for change in changes {
+        match change {
+            WorkspaceChange::Modified { .. } => counts.0 += 1,
+            WorkspaceChange::Untracked { .. } => counts.1 += 1,
+            WorkspaceChange::Deleted { .. } => counts.2 += 1,
+            WorkspaceChange::Mode { path, .. } if !content.contains(path.as_str()) => counts.0 += 1,
+            WorkspaceChange::Mode { .. } => {}
+        }
+    }
+    counts
 }
 
 /// A shelved workspace state.
@@ -96,6 +125,9 @@ impl ShelfManager {
                 WorkspaceChange::Deleted { path } => {
                     lines.push(format!("deleted {}", path));
                 }
+                WorkspaceChange::Mode { path, mode } => {
+                    lines.push(format!("mode {:o} {}", mode, path));
+                }
             }
         }
 
@@ -157,6 +189,14 @@ impl ShelfManager {
             } else if let Some(rest) = line.strip_prefix("deleted ") {
                 shelf.workspace_changes.push(WorkspaceChange::Deleted {
                     path: rest.to_string(),
+                });
+            } else if let Some(rest) = line.strip_prefix("mode ")
+                && let Some((mode, path)) = rest.split_once(' ')
+                && let Ok(mode) = u32::from_str_radix(mode, 8)
+            {
+                shelf.workspace_changes.push(WorkspaceChange::Mode {
+                    path: path.to_string(),
+                    mode,
                 });
             }
         }
@@ -348,6 +388,43 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, WorkspaceChange::Deleted { path } if path == ".gitignore"))
         );
+    }
+
+    #[test]
+    fn mode_changes_round_trip_and_count_once_per_path() {
+        let (_dir, mgr) = setup();
+        let h = B3Hash::digest(b"x");
+        let changes = vec![
+            WorkspaceChange::Modified {
+                path: "edited.sh".into(),
+                hash: h,
+            },
+            WorkspaceChange::Mode {
+                path: "edited.sh".into(),
+                mode: crate::fsmerkle::MODE_EXEC,
+            },
+            WorkspaceChange::Mode {
+                path: "chmod only".into(),
+                mode: crate::fsmerkle::MODE_FILE,
+            },
+            WorkspaceChange::Mode {
+                path: "link".into(),
+                mode: crate::fsmerkle::MODE_SYMLINK,
+            },
+        ];
+        let shelf = Shelf {
+            timeline: "t".into(),
+            staged_files: BTreeMap::new(),
+            workspace_changes: changes.clone(),
+            created_at: 1,
+        };
+        mgr.save_shelf(&shelf).unwrap();
+        assert_eq!(
+            mgr.load_shelf("t").unwrap().unwrap().workspace_changes,
+            changes
+        );
+        // edited.sh is one modification, not two.
+        assert_eq!(change_counts(&changes), (3, 0, 0));
     }
 
     #[test]

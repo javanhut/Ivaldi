@@ -270,6 +270,96 @@ fn file_mode(meta: &fs::Metadata) -> Option<u32> {
     }
 }
 
+/// Give the file at `path` tree mode `mode`: a symlink is re-created from the
+/// file's bytes (its target text, as stored); exec bits are set or cleared.
+/// A missing path is left alone. Exec bits are a no-op where the platform
+/// has none.
+pub(crate) fn apply_mode(path: &Path, mode: u32) -> Result<(), WorkspaceError> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if mode == fsmerkle::MODE_SYMLINK {
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let target = fs::read(path)?;
+            fs::remove_file(path)?;
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), path)?;
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if meta.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let perm = if mode == fsmerkle::MODE_EXEC {
+            0o755
+        } else {
+            0o644
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(perm))?;
+    }
+    Ok(())
+}
+
+/// Where tree path `rel` lives in `work_dir`, or `None` when Ivaldi must not
+/// read or remove it there: reserved metadata (`ignore::is_reserved`), a
+/// malformed component, or anything beneath a symlinked directory, which
+/// would reach outside the working tree.
+pub(crate) fn worktree_path(work_dir: &Path, rel: &str) -> Option<PathBuf> {
+    // A directory argument may carry a trailing `/`.
+    let rel = rel.strip_suffix('/').unwrap_or(rel);
+    if crate::ignore::is_reserved(rel) {
+        return None;
+    }
+    let mut full = work_dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        full.push(part);
+        if parts.peek().is_some()
+            && fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+    }
+    Some(full)
+}
+
+/// Where to write tree path `rel`, with its parent directories in place.
+/// A symlink standing where the tree needs a directory is replaced by one
+/// (only the link goes), so the write can never follow it outside the
+/// working tree. `None` for paths never written (reserved, malformed).
+pub(crate) fn writable_worktree_path(
+    work_dir: &Path,
+    rel: &str,
+) -> Result<Option<PathBuf>, WorkspaceError> {
+    if crate::ignore::is_reserved(rel) {
+        return Ok(None);
+    }
+    let mut full = work_dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() || part == "." || part == ".." {
+            return Ok(None);
+        }
+        full.push(part);
+        if parts.peek().is_some() {
+            if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+                fs::remove_file(&full)?;
+            }
+            if fs::symlink_metadata(&full).is_err() {
+                fs::create_dir(&full)?;
+            }
+        }
+    }
+    Ok(Some(full))
+}
+
 /// Tree mode of whatever is at `path` now, if observable here.
 fn disk_mode(path: &Path) -> Option<u32> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -458,9 +548,12 @@ impl<'a> Workspace<'a> {
         let (files, mut dotfiles) = self.scan_with_dotfiles(ignore)?;
         let mut all: BTreeSet<String> = files.into_iter().collect();
         for path in tracked.keys() {
-            if !all.contains(path)
-                && fs::symlink_metadata(self.work_dir.join(path)).is_ok_and(|m| !m.is_dir())
-            {
+            // Only something status can hash without blocking (a FIFO would)
+            // or reaching outside the tree (through a symlinked directory).
+            let present = worktree_path(&self.work_dir, path)
+                .and_then(|full| fs::symlink_metadata(full).ok())
+                .is_some_and(|m| m.is_file() || m.file_type().is_symlink());
+            if present && !all.contains(path) {
                 all.insert(path.clone());
             }
         }
@@ -495,8 +588,10 @@ impl<'a> Workspace<'a> {
 
             let file_type = entry.file_type().map_err(WorkspaceError::Io)?;
 
+            // Parents were checked on the way down (`expand_dir` checks its
+            // root), so each entry only needs its own rules.
             if file_type.is_dir() {
-                if ignore.is_dir_ignored(&rel_path) {
+                if ignore.is_walked_dir_ignored(&rel_path) {
                     continue;
                 }
                 self.scan_dir(&entry.path(), &rel_path, ignore, files, dotfiles)?;
@@ -512,7 +607,7 @@ impl<'a> Workspace<'a> {
                 {
                     dotfiles.push(rel_path.clone());
                 }
-                if !ignore.is_ignored(&rel_path) {
+                if !ignore.is_walked_file_ignored(&rel_path) {
                     files.push(rel_path);
                 }
             }
@@ -564,7 +659,13 @@ impl<'a> Workspace<'a> {
                 continue;
             }
 
-            let full_path = self.work_dir.join(path);
+            // Reaching it through a symlinked directory would stage bytes
+            // from outside the working tree.
+            let Some(full_path) = worktree_path(&self.work_dir, path) else {
+                return Err(WorkspaceError::Io(std::io::Error::other(format!(
+                    "'{path}' is beyond a symbolic link"
+                ))));
+            };
             // lstat: a symlink to a directory is staged as a link, not
             // expanded through.
             let metadata = match fs::symlink_metadata(&full_path) {
@@ -726,7 +827,13 @@ impl<'a> Workspace<'a> {
                 continue;
             }
 
-            let full_path = self.work_dir.join(path);
+            // Reaching it through a symlinked directory would stage bytes
+            // from outside the working tree.
+            let Some(full_path) = worktree_path(&self.work_dir, path) else {
+                return Err(WorkspaceError::Io(std::io::Error::other(format!(
+                    "'{path}' is beyond a symbolic link"
+                ))));
+            };
             // lstat: a symlink to a directory is staged as a link, not
             // expanded through.
             let metadata = match fs::symlink_metadata(&full_path) {
@@ -1049,14 +1156,10 @@ impl<'a> Workspace<'a> {
         Ok(result)
     }
 
-    /// Hash with bounded memory; repeated status/gather share the stat cache.
-    fn hash_working_file(&self, path: &str) -> Result<B3Hash, WorkspaceError> {
-        self.hash_working_entry(path).map(|(hash, _)| hash)
-    }
-
-    /// [`Self::hash_working_file`] plus the tree mode on disk, from the same
-    /// lstat. The mode is `None` where it can't be observed (no exec bits on
-    /// this platform), and then never counts as a change.
+    /// Hash a working file with bounded memory (repeated status/gather share
+    /// the stat cache), plus its tree mode on disk from the same lstat. The
+    /// mode is `None` where it can't be observed (no exec bits on this
+    /// platform), and then never counts as a change.
     fn hash_working_entry(&self, path: &str) -> Result<(B3Hash, Option<u32>), WorkspaceError> {
         let full_path = self.work_dir.join(path);
         let before = Stamp::read(&full_path);
@@ -1176,10 +1279,9 @@ impl<'a> Workspace<'a> {
 
         // Write/update files
         for (path, (blob_hash, mode)) in &target_files {
-            let full_path = self.work_dir.join(path);
-            if let Some(parent) = full_path.parent() {
-                fs::create_dir_all(parent).map_err(WorkspaceError::Io)?;
-            }
+            let Some(full_path) = writable_worktree_path(&self.work_dir, path)? else {
+                continue;
+            };
 
             if *mode != crate::fsmerkle::MODE_SYMLINK
                 && store
@@ -1199,8 +1301,9 @@ impl<'a> Workspace<'a> {
         // Remove non-ignored files not in target tree
         let target_set: BTreeSet<&str> = target_files.keys().map(|s| s.as_str()).collect();
         for path in &current_set {
-            if !target_set.contains(path.as_str()) {
-                let full_path = self.work_dir.join(path);
+            if !target_set.contains(path.as_str())
+                && let Some(full_path) = worktree_path(&self.work_dir, path)
+            {
                 let _ = fs::remove_file(&full_path);
             }
         }
@@ -1407,12 +1510,16 @@ impl<'a> Workspace<'a> {
         ignore: &PatternCache,
     ) -> Result<Vec<crate::shelf::WorkspaceChange>, WorkspaceError> {
         let store = FsStore::new(self.cas);
-        let mut known_files: BTreeMap<String, B3Hash> = BTreeMap::new();
+        let mut known_blobs: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
         if let Some(tree_hash) = base_tree
             && tree_hash != B3Hash::ZERO
         {
-            self.collect_tree_files(&store, tree_hash, "", &mut known_files)?;
+            self.collect_tree_blobs(&store, tree_hash, "", &mut known_blobs)?;
         }
+        let known_files: BTreeMap<String, B3Hash> = known_blobs
+            .iter()
+            .map(|(path, &(hash, _))| (path.clone(), hash))
+            .collect();
 
         let (disk_files, _) = self.scan_tracked(ignore, &known_files)?;
         let disk_set: BTreeSet<&str> = disk_files.iter().map(|s| s.as_str()).collect();
@@ -1423,10 +1530,33 @@ impl<'a> Workspace<'a> {
             // Snapshots run this ahead of every workspace-rewriting command,
             // so the common case — an unchanged file — must cost a stat, not
             // a read. Only content that actually has to be saved is loaded.
-            if let Some(known_hash) = known_files.get(path.as_str())
-                && (*known_hash == self.hash_working_file(path)?
-                    || self.matches_unchunked(path, *known_hash)?)
-            {
+            let (working_hash, disk_mode) = self.hash_working_entry(path)?;
+            let known = known_blobs.get(path.as_str()).copied();
+            let same_content = match known {
+                Some((known_hash, _)) => {
+                    known_hash == working_hash || self.matches_unchunked(path, known_hash)?
+                }
+                None => false,
+            };
+            // The mode to record, if a plain restore would not reproduce it.
+            // Content is restored by writing bytes over the base's file (or a
+            // fresh plain file), so any non-plain mode alongside new content
+            // is recorded; with unchanged content, only an actual chmod is.
+            let mode_change = disk_mode.filter(|&mode| {
+                let known_mode = known.map_or(fsmerkle::MODE_FILE, |(_, m)| m);
+                if same_content {
+                    mode != known_mode
+                } else {
+                    mode != fsmerkle::MODE_FILE || known_mode != fsmerkle::MODE_FILE
+                }
+            });
+            if same_content {
+                if let Some(mode) = mode_change {
+                    changes.push(crate::shelf::WorkspaceChange::Mode {
+                        path: path.clone(),
+                        mode,
+                    });
+                }
                 continue;
             }
 
@@ -1457,6 +1587,13 @@ impl<'a> Workspace<'a> {
                     });
                 }
             }
+            // After its content, so a restore writes the bytes first.
+            if let Some(mode) = mode_change {
+                changes.push(crate::shelf::WorkspaceChange::Mode {
+                    path: path.clone(),
+                    mode,
+                });
+            }
         }
 
         // Files in the base tree but missing from disk are Deleted.
@@ -1483,22 +1620,26 @@ impl<'a> Workspace<'a> {
                 crate::shelf::WorkspaceChange::Modified { path, hash }
                 | crate::shelf::WorkspaceChange::Untracked { path, hash } => {
                     let (_, content) = store.load_blob(*hash).map_err(WorkspaceError::FsMerkle)?;
-                    let full_path = self.work_dir.join(path);
-                    if let Some(parent) = full_path.parent() {
-                        fs::create_dir_all(parent).map_err(WorkspaceError::Io)?;
-                    }
+                    let Some(full_path) = writable_worktree_path(&self.work_dir, path)? else {
+                        continue;
+                    };
                     // Never write through a link `materialize` just put here:
-                    // its target may be outside the working tree.
+                    // its target may be outside the working tree. A change
+                    // that is itself a link is re-linked by its `Mode` entry.
                     if fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
                         fs::remove_file(&full_path).map_err(WorkspaceError::Io)?;
                     }
-                    // ponytail: a shelved retarget of a tracked symlink comes
-                    // back as a regular file holding the target text; the
-                    // shelf format has no link kind yet.
                     fs::write(&full_path, &content).map_err(WorkspaceError::Io)?;
                 }
+                crate::shelf::WorkspaceChange::Mode { path, mode } => {
+                    if let Some(full_path) = worktree_path(&self.work_dir, path) {
+                        apply_mode(&full_path, *mode)?;
+                    }
+                }
                 crate::shelf::WorkspaceChange::Deleted { path } => {
-                    let full_path = self.work_dir.join(path);
+                    let Some(full_path) = worktree_path(&self.work_dir, path) else {
+                        continue;
+                    };
                     let _ = fs::remove_file(&full_path);
                     // Best-effort cleanup of empty parents.
                     if let Some(mut parent) = full_path.parent().map(Path::to_path_buf) {
@@ -2474,6 +2615,230 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn chmod_alone_is_a_change_status_shows_and_shelving_restores() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, cas) = setup_workspace();
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let ignore = PatternCache::new(&[]);
+        fs::write(dir.path().join("tool.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        symlink("a.txt", dir.path().join("link")).unwrap();
+        ws.gather(&["tool.sh", "a.txt", "link"], &empty_allowlist(&dir))
+            .unwrap();
+        let tree = ws.build_seal_tree(None).unwrap();
+        ws.staging.clear();
+        let set_mode = |file: &str, mode| {
+            fs::set_permissions(dir.path().join(file), fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        set_mode("tool.sh", 0o755);
+        fs::remove_file(dir.path().join("link")).unwrap();
+        symlink("tool.sh", dir.path().join("link")).unwrap();
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        let tool = status.iter().find(|f| f.path == "tool.sh").unwrap();
+        assert_eq!(tool.state, FileState::Modified, "chmod alone is a change");
+
+        let changes = ws.capture_changes(Some(tree), &ignore).unwrap();
+        assert!(changes.contains(&crate::shelf::WorkspaceChange::Mode {
+            path: "tool.sh".into(),
+            mode: fsmerkle::MODE_EXEC,
+        }));
+        assert!(changes.contains(&crate::shelf::WorkspaceChange::Mode {
+            path: "link".into(),
+            mode: fsmerkle::MODE_SYMLINK,
+        }));
+
+        // As a switch does: back to the tip, then re-apply the shelf.
+        ws.materialize(tree).unwrap();
+        assert_eq!(
+            fs::metadata(dir.path().join("tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        ws.apply_changes(&changes).unwrap();
+        assert_ne!(
+            fs::metadata(dir.path().join("tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert_eq!(
+            fs::read_link(dir.path().join("link")).unwrap(),
+            Path::new("tool.sh")
+        );
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        let link = status.iter().find(|f| f.path == "link").unwrap();
+        assert_eq!(link.state, FileState::Modified);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn chmod_alone_seals_the_new_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cas) = setup_workspace();
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        fs::write(dir.path().join("tool.sh"), "#!/bin/sh\n").unwrap();
+        ws.gather(&["tool.sh"], &empty_allowlist(&dir)).unwrap();
+        let parent = ws.build_seal_tree(None).unwrap();
+        ws.staging.clear();
+
+        fs::set_permissions(
+            dir.path().join("tool.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        ws.gather(&["tool.sh"], &empty_allowlist(&dir)).unwrap();
+        assert_eq!(ws.staging.staged_mode("tool.sh"), Some(fsmerkle::MODE_EXEC));
+        let tree = ws.build_seal_tree(Some(parent)).unwrap();
+        assert_ne!(tree, parent);
+        assert_eq!(
+            ws.list_tree_blobs(tree).unwrap()["tool.sh"].1,
+            fsmerkle::MODE_EXEC
+        );
+    }
+
+    /// A tree from `path → (content, mode)` (blobs stored).
+    fn tree_of(cas: &MemoryCas, files: &[(&str, &str, u32)]) -> B3Hash {
+        let store = FsStore::new(cas);
+        let entries = files
+            .iter()
+            .map(|(p, c, m)| (p.to_string(), (store.put_blob(c.as_bytes()).unwrap().0, *m)))
+            .collect();
+        store.build_tree_from_entries(&entries).unwrap()
+    }
+
+    #[test]
+    fn repository_metadata_in_a_tree_is_never_written_or_removed() {
+        let (dir, cas) = setup_workspace();
+        let head = dir.path().join(".ivaldi/HEAD");
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let hostile = tree_of(
+            &cas,
+            &[
+                (".ivaldi/HEAD", "evil", MODE_FILE),
+                (".Git/config", "x", MODE_FILE),
+                ("a.txt", "a", MODE_FILE),
+            ],
+        );
+        let plain = tree_of(&cas, &[("a.txt", "a", MODE_FILE)]);
+
+        ws.materialize(hostile).unwrap();
+        assert_eq!(fs::read_to_string(&head).unwrap(), "ref: refs/heads/main\n");
+        assert!(!dir.path().join(".Git").exists());
+        // Leaving a tree that "tracked" HEAD must not delete the real one.
+        ws.materialize_from(Some(hostile), plain).unwrap();
+        assert!(head.exists());
+        let status = ws.status(Some(hostile), &PatternCache::new(&[])).unwrap();
+        assert!(
+            status
+                .iter()
+                .all(|f| !f.path.starts_with(".ivaldi") || f.state == FileState::Deleted),
+            "never read as present"
+        );
+        assert!(matches!(
+            Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"))
+                .gather(&[".ivaldi/HEAD"], &empty_allowlist(&dir)),
+            Err(WorkspaceError::SecurityBlocked(_))
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tracked_path_that_became_a_fifo_reads_as_deleted_without_blocking() {
+        let (dir, cas) = setup_workspace();
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let tree = tree_of(&cas, &[("p", "p", MODE_FILE)]);
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("p"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = ws.status(Some(tree), &PatternCache::new(&[])).unwrap();
+        assert_eq!(status[0].state, FileState::Deleted);
+        assert!(matches!(
+            ws.capture_changes(Some(tree), &PatternCache::new(&[]))
+                .unwrap()
+                .as_slice(),
+            [crate::shelf::WorkspaceChange::Deleted { .. }]
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nothing_is_read_written_or_removed_through_a_symlinked_directory() {
+        let (dir, cas) = setup_workspace();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("f"), "OUTSIDE").unwrap();
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let ignore = PatternCache::new(&[]);
+        let tree = tree_of(&cas, &[("sub/f", "inside", MODE_FILE)]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+
+        // Read side: the tracked file is gone, not "modified" to the
+        // outside file's bytes; an explicit gather is refused.
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        assert_eq!(status[0].state, FileState::Deleted);
+        let changes = ws.capture_changes(Some(tree), &ignore).unwrap();
+        assert!(matches!(
+            changes.as_slice(),
+            [crate::shelf::WorkspaceChange::Deleted { .. }]
+        ));
+        let mut ws_mut = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        assert!(ws_mut.gather(&["sub/f"], &empty_allowlist(&dir)).is_err());
+
+        // Removal side: restoring that deletion leaves the outside file.
+        ws.apply_changes(&changes).unwrap();
+        assert_eq!(
+            fs::read_to_string(outside.path().join("f")).unwrap(),
+            "OUTSIDE"
+        );
+
+        // Write side: materializing replaces the link with a real directory.
+        ws.materialize(tree).unwrap();
+        assert!(
+            !fs::symlink_metadata(dir.path().join("sub"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sub/f")).unwrap(),
+            "inside"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("f")).unwrap(),
+            "OUTSIDE"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn switching_from_a_symlinked_dir_tree_never_writes_outside() {
+        // Tree A has `d` as a link; tree B has `d/f`. A hostile history can
+        // make this pair to drop a file anywhere the link points.
+        let (dir, cas) = setup_workspace();
+        let outside = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let target = outside.path().to_str().unwrap();
+        let a = tree_of(&cas, &[("d", target, fsmerkle::MODE_SYMLINK)]);
+        let b = tree_of(&cas, &[("d/f", "payload", MODE_FILE)]);
+        ws.materialize(a).unwrap();
+        ws.materialize_from(Some(a), b).unwrap();
+        assert!(!outside.path().join("f").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("d/f")).unwrap(),
+            "payload"
+        );
+    }
+
+    #[test]
     fn seal_keeps_inherited_modes() {
         let (dir, cas) = setup_workspace();
         let ws_dir = dir.path().join(".ivaldi");
@@ -2926,7 +3291,7 @@ mod tests {
             ws.status(Some(tree), &ignore).unwrap()[0].state,
             FileState::Unmodified
         );
-        assert_eq!(ws.hash_working_file("big.bin").unwrap(), blob);
+        assert_eq!(ws.hash_working_entry("big.bin").unwrap().0, blob);
         // Gather takes the cached hash: nothing re-encoded, nothing stored.
         let before = cas.len();
         ws.gather_all(&ignore).unwrap();

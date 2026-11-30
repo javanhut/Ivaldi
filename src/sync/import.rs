@@ -549,7 +549,8 @@ fn ivaldi_tree_for_commit(
     // failed; committing a tree without it would silently drop the file.
     let mut hash_file_map: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
     for entry in &tree.tree {
-        if entry.entry_type != "blob" {
+        // Repository metadata is never imported (see `imported_entry_name`).
+        if entry.entry_type != "blob" || crate::ignore::is_reserved(&entry.path) {
             continue;
         }
         let mode = match entry.mode.as_str() {

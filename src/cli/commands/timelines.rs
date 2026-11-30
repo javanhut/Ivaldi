@@ -49,14 +49,7 @@ pub(crate) fn do_timeline_switch(
     let shelf_mgr = ShelfManager::new(ivaldi_dir);
 
     fn change_counts(changes: &[WorkspaceChange], staged: usize) -> Vec<String> {
-        let mut counts = (0usize, 0usize, 0usize);
-        for c in changes {
-            match c {
-                WorkspaceChange::Modified { .. } => counts.0 += 1,
-                WorkspaceChange::Untracked { .. } => counts.1 += 1,
-                WorkspaceChange::Deleted { .. } => counts.2 += 1,
-            }
-        }
+        let counts = crate::shelf::change_counts(changes);
         let mut summary = Vec::new();
         if counts.0 > 0 {
             summary.push(format!("{} modified", counts.0));

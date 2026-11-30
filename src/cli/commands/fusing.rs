@@ -391,6 +391,10 @@ fn print_carry_report(report: &crate::carry::CarryReport) {
                 Outcome::KeptChangedByFuse => {
                     "you deleted it, the fuse changed it — fused version kept"
                 }
+                Outcome::BeyondFusedLink => {
+                    "the fuse made a parent directory a symlink — fused version kept; \
+                     yours is in the snapshot"
+                }
                 Outcome::Clean | Outcome::Settled | Outcome::AlreadyFused => {
                     unreachable!("not attention outcomes")
                 }
