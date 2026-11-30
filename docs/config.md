@@ -18,6 +18,7 @@ These are the keys ivaldi reads (also shown by `ivaldi config --help`):
 | `user.email` | Author email recorded alongside the name | `name@domain.tld` |
 | `color.ui` | Colored CLI output | `true` / `false` |
 | `core.autoshelf` | Auto-shelve uncommitted changes on timeline switch | `true` / `false` |
+| `core.filemode` | Read exec bits from disk; `forge` sets `false` where the filesystem can't keep them (exFAT, FAT) | `true` / `false` |
 | `core.editor` | Editor launched by `ivaldi seal` when no `-m` is given | command line, e.g. `nano` or `code --wait` |
 | `portal.default` | Default remote for upload/sync with several portals | repo spec (`owner/repo` or URL) |
 
@@ -178,6 +179,7 @@ let path = global_config_path();
 |-----|---------|---------|
 | `color.ui` | `true` | Enable colored terminal output |
 | `core.autoshelf` | `true` | Auto-shelve uncommitted changes on timeline switch |
+| `core.filemode` | `true` (`false` if `forge` finds chmod doesn't stick) | Whether exec bits on disk count as changes |
 
 ## Known Keys
 
@@ -187,6 +189,7 @@ let path = global_config_path();
 | `user.email` | string | Required to create seals |
 | `color.ui` | bool | |
 | `core.autoshelf` | bool | |
+| `core.filemode` | bool | Off: status and gather ignore exec bits on disk; seals keep the modes already recorded |
 | `core.editor` | string | Seal-message editor; beats `$VISUAL` and `$EDITOR`, falls back to `vim` |
 | `portal.default` | `owner/repo` | Default remote for `upload` / `sync` / `scout` |
 

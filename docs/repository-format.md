@@ -9,7 +9,7 @@ upgrades.
 
 ```
 format = 4
-min_ivaldi = 0.2.0
+min_ivaldi = 0.1.4
 features =
 ```
 

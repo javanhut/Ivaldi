@@ -29,6 +29,11 @@ pub const KNOWN_KEYS: &[(&str, &str, &str)] = &[
         "true",
     ),
     (
+        "core.filemode",
+        "Read exec bits from disk (false where the filesystem can't keep them, e.g. exFAT)",
+        "true",
+    ),
+    (
         "core.editor",
         "Editor for composing seal messages (overrides $VISUAL/$EDITOR)",
         "\"code --wait\"",
@@ -85,7 +90,7 @@ pub fn validate_set(key: &str, value: &str) -> Result<Option<String>, String> {
                 ));
             }
         }
-        "color.ui" | "core.autoshelf" => {
+        "color.ui" | "core.autoshelf" | "core.filemode" => {
             if value != "true" && value != "false" {
                 return Err(format!(
                     "{} must be 'true' or 'false' (got '{}')",

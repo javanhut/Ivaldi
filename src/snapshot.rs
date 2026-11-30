@@ -109,6 +109,10 @@ pub fn take(repo: &Repo, cas: &FileCas, command: &str) -> Result<u64, SnapshotEr
     SnapshotManager::new(&repo.ivaldi_dir).save(&snapshot)
 }
 
+/// `.ivaldi/restore-from`: the tree a [`restore`] is moving the working tree
+/// off, kept from just before the head moves until the files follow it.
+const RESTORE_FROM: &str = "restore-from";
+
 /// Put the repository back the way `snapshot` found it: timeline head, files,
 /// and staging.
 ///
@@ -129,19 +133,36 @@ pub fn restore(repo: &Repo, cas: &FileCas, snapshot: &Snapshot) -> Result<(), Sn
             .get_leaf(head)?
             .ok_or(SnapshotError::MissingHead(head))?;
         // What the working tree was checked out at before this restore, so
-        // files only that tree tracked go too.
+        // files only that tree tracked go too. Journaled before the head
+        // moves: a retry after a crash finds the head already moved and
+        // would otherwise take the target itself for the old tree.
+        let journal = repo.ivaldi_dir.join(RESTORE_FROM);
         let current_head = repo.get_timeline_head(&snapshot.timeline)?;
-        let from = match current_head {
-            Some(idx) => repo.get_leaf(idx)?.map(|l| l.tree_root),
-            None => None,
+        let from = match fs::read_to_string(&journal) {
+            Ok(hex) => Some(
+                B3Hash::from_hex(hex.trim())
+                    .ok_or_else(|| SnapshotError::Malformed(snapshot.id, hex.clone()))?,
+            ),
+            Err(_) => match current_head {
+                Some(idx) => repo.get_leaf(idx)?.map(|l| l.tree_root),
+                None => None,
+            },
         };
         if current_head != Some(head) {
+            if let Some(from) = from {
+                crate::atomic_io::atomic_write(&journal, from.to_hex().as_bytes())?;
+            }
             // The seals this leaves behind are orphaned, not deleted — the
             // history is append-only — so they stay reachable by name.
             repo.set_timeline_head(&snapshot.timeline, head)?;
         }
         crate::failpoint::fail_point("oops.after_head");
         ws.materialize_from(from, leaf.tree_root)?;
+        match fs::remove_file(&journal) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     crate::failpoint::fail_point("oops.after_materialize");
     ws.apply_changes(&snapshot.workspace_changes)?;

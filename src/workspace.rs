@@ -166,7 +166,8 @@ impl StagingArea {
     ///
     /// Format is line-oriented and human-readable:
     /// - `<hash> <path>` for additions/modifications (existing format)
-    /// - `mode <octal> <hash> <path>` for the same with an observed mode
+    /// - `mode <octal> <path>` for an observed mode, after every entry line:
+    ///   an older binary skips it (not a hash) and keeps the entry itself
     /// - `del <path>` for deletions (new)
     pub fn save(&self, ivaldi_dir: &Path) -> Result<(), std::io::Error> {
         let stage_dir = ivaldi_dir.join("stage");
@@ -176,10 +177,10 @@ impl StagingArea {
         let mut content = String::new();
 
         for (path, hash) in &self.staged {
-            match self.modes.get(path) {
-                Some(mode) => content.push_str(&format!("mode {:o} {} {}\n", mode, hash, path)),
-                None => content.push_str(&format!("{} {}\n", hash, path)),
-            }
+            content.push_str(&format!("{} {}\n", hash, path));
+        }
+        for (path, mode) in &self.modes {
+            content.push_str(&format!("mode {:o} {}\n", mode, path));
         }
         for path in &self.deletions {
             content.push_str(&format!("del {}\n", path));
@@ -199,6 +200,7 @@ impl StagingArea {
         };
 
         let mut staging = Self::new();
+        let mut mode_lines = Vec::new();
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -209,14 +211,25 @@ impl StagingArea {
             } else if let Some(rest) = line.strip_prefix("mode ")
                 && let Some((mode_str, rest)) = rest.split_once(' ')
                 && let Ok(mode) = u32::from_str_radix(mode_str, 8)
-                && let Some((hash_str, path)) = rest.split_once(' ')
-                && let Some(hash) = B3Hash::from_hex(hash_str)
             {
-                staging.stage_with_mode(path, hash, Some(mode));
+                match rest.split_once(' ') {
+                    // Interim `mode <octal> <hash> <path>` from 0.1.3 dev builds.
+                    Some((hash_str, path)) if let Some(hash) = B3Hash::from_hex(hash_str) => {
+                        staging.stage_with_mode(path, hash, Some(mode));
+                    }
+                    _ => mode_lines.push((rest.to_string(), mode)),
+                }
             } else if let Some((hash_str, path)) = line.split_once(' ')
                 && let Some(hash) = B3Hash::from_hex(hash_str)
             {
                 staging.stage(path, hash);
+            }
+        }
+        // Modes attach to entries staged above (an orphan line is dropped).
+        for (path, mode) in mode_lines {
+            let path = normalize_rel_path(&path);
+            if staging.staged.contains_key(&path) {
+                staging.modes.insert(path, mode);
             }
         }
         staging
@@ -496,6 +509,10 @@ pub struct Workspace<'a> {
     cas: &'a dyn Cas,
     work_dir: PathBuf,
     ivaldi_dir: PathBuf,
+    /// `core.filemode`: whether exec bits on disk mean anything. Off where
+    /// the filesystem reports every file executable (exFAT, FAT, some
+    /// network mounts); then only the sealed modes count.
+    filemode: bool,
     pub staging: StagingArea,
     pub skipped: SkipSet,
     file_cache: RefCell<FileCache>,
@@ -507,11 +524,18 @@ impl<'a> Workspace<'a> {
         Self {
             cas,
             work_dir: work_dir.as_ref().to_path_buf(),
+            filemode: crate::config::load_config(&ivaldi_dir).get("core.filemode") != Some("false"),
             ivaldi_dir: ivaldi_dir.clone(),
             staging: StagingArea::load(&ivaldi_dir),
             skipped: SkipSet::load(&ivaldi_dir),
             file_cache: RefCell::new(FileCache::load(&ivaldi_dir)),
         }
+    }
+
+    /// A mode read from disk, as far as it can be trusted here: with
+    /// `core.filemode` off only a symlink is observable.
+    fn observable(&self, mode: Option<u32>) -> Option<u32> {
+        mode.filter(|&m| self.filemode || m == fsmerkle::MODE_SYMLINK)
     }
 
     /// Scan the working directory and return all file paths (relative),
@@ -628,16 +652,22 @@ impl<'a> Workspace<'a> {
         paths: &[&str],
         allowlist: &DotfileAllowlist,
     ) -> Result<GatherResult, WorkspaceError> {
-        self.gather_with_progress(paths, allowlist, &mut |_| {})
+        self.gather_with_progress(paths, allowlist, &BTreeMap::new(), &mut |_| {})
     }
 
     /// Like [`Workspace::gather`], but invokes `on` with each gathered path
     /// right after its content is stored in the CAS. Used by the CLI to drive
     /// a progress bar during hashing.
+    ///
+    /// `tracked` is the parent tree's file list: a path already in it was
+    /// confirmed when first sealed (here or by whichever peer sealed it), so
+    /// it skips the dotfile prompt, and a tracked protected file (an imported
+    /// `.env.example`) may be staged when named explicitly.
     pub fn gather_with_progress(
         &mut self,
         paths: &[&str],
         allowlist: &DotfileAllowlist,
+        tracked: &BTreeMap<String, B3Hash>,
         on: &mut dyn FnMut(&str),
     ) -> Result<GatherResult, WorkspaceError> {
         let mut gathered = Vec::new();
@@ -647,8 +677,12 @@ impl<'a> Workspace<'a> {
         let mut ignore: Option<PatternCache> = None;
 
         for &path in paths {
-            // Hard block: security-pattern files can never be staged
-            if crate::ignore::is_security_blocked(path) {
+            // Hard block: secrets and repository metadata are never staged.
+            // The one exception is a protected file history already tracks,
+            // named explicitly: its contents are sealed already.
+            if crate::ignore::is_security_blocked(path)
+                && (crate::ignore::is_reserved(path) || !tracked.contains_key(path))
+            {
                 return Err(WorkspaceError::SecurityBlocked(path.to_string()));
             }
 
@@ -685,6 +719,7 @@ impl<'a> Workspace<'a> {
             if basename.starts_with('.')
                 && basename != ".ivaldiignore"
                 && !allowlist.is_allowed(path)
+                && !tracked.contains_key(path)
             {
                 needs_confirmation.push(path.to_string());
                 continue;
@@ -713,6 +748,7 @@ impl<'a> Workspace<'a> {
             gathered,
             needs_confirmation,
             skipped,
+            protected: Vec::new(),
         })
     }
 
@@ -799,7 +835,8 @@ impl<'a> Workspace<'a> {
                 .record(rel, file.before, file.after, file.hash, observed);
         }
         on(rel);
-        self.staging.stage_with_mode(rel, file.hash, file.mode);
+        let mode = self.observable(file.mode);
+        self.staging.stage_with_mode(rel, file.hash, mode);
     }
 
     fn stage_path(&mut self, rel: &str, on: &mut dyn FnMut(&str)) -> Result<(), WorkspaceError> {
@@ -883,7 +920,7 @@ impl<'a> Workspace<'a> {
         on: &mut dyn FnMut(&str),
     ) -> Result<GatherResult, WorkspaceError> {
         let (files, dotfiles) = self.scan_tracked(ignore, tracked)?;
-        self.gather_scanned_with_progress(&files, dotfiles, on)
+        self.gather_scanned_with_progress(&files, dotfiles, tracked, on)
     }
 
     /// Reuse the CLI's scan for staging, deletion detection and progress.
@@ -892,27 +929,24 @@ impl<'a> Workspace<'a> {
         &mut self,
         files: &[String],
         dotfiles: Vec<String>,
+        tracked: &BTreeMap<String, B3Hash>,
         on: &mut dyn FnMut(&str),
     ) -> Result<GatherResult, WorkspaceError> {
-        let mut allowlist = DotfileAllowlist::load(&self.ivaldi_dir);
-        // The scan lists a dotfile only once it is tracked: it was confirmed
-        // when first sealed, here or on whichever peer sealed it.
-        for path in files {
-            allowlist.allow(path);
-        }
-        // A tracked security-blocked file (an imported `.env.example`) is
-        // listed so it never reads as deleted, but `gather .` leaves it at
-        // its sealed version instead of failing on the hard block.
-        let paths: Vec<&str> = files
+        let allowlist = DotfileAllowlist::load(&self.ivaldi_dir);
+        // A tracked protected file (an imported `.env.example`) is listed so
+        // it never reads as deleted, but a bulk gather leaves it at its sealed
+        // version: changes to it are staged only by name.
+        let (protected, paths): (Vec<&String>, Vec<&String>) = files
             .iter()
-            .filter(|p| !self.skipped.covers(p) && !crate::ignore::is_security_blocked(p))
-            .map(String::as_str)
-            .collect();
-        let result = self.gather_with_progress(&paths, &allowlist, on)?;
+            .filter(|p| !self.skipped.covers(p))
+            .partition(|p| crate::ignore::is_security_blocked(p));
+        let paths: Vec<&str> = paths.into_iter().map(String::as_str).collect();
+        let result = self.gather_with_progress(&paths, &allowlist, tracked, on)?;
         Ok(GatherResult {
             gathered: result.gathered,
             needs_confirmation: dotfiles,
             skipped: result.skipped,
+            protected: protected.into_iter().cloned().collect(),
         })
     }
 
@@ -982,7 +1016,7 @@ impl<'a> Workspace<'a> {
             let mode = self
                 .staging
                 .staged_mode(path)
-                .or_else(|| disk_mode(&self.work_dir.join(path)))
+                .or_else(|| self.observable(disk_mode(&self.work_dir.join(path))))
                 .or(parent.map(|(_, mode)| mode))
                 .unwrap_or(fsmerkle::MODE_FILE);
             file_map.insert(path.clone(), (hash, mode));
@@ -1173,7 +1207,7 @@ impl<'a> Workspace<'a> {
                 Some(fsmerkle::MODE_SYMLINK),
             ));
         }
-        let mode = before.as_ref().map(Stamp::tree_mode);
+        let mode = self.observable(before.as_ref().map(Stamp::tree_mode));
         if let Some(hash) = self.file_cache.borrow().lookup(path, &before) {
             return Ok((hash, mode));
         }
@@ -1530,13 +1564,17 @@ impl<'a> Workspace<'a> {
             // Snapshots run this ahead of every workspace-rewriting command,
             // so the common case — an unchanged file — must cost a stat, not
             // a read. Only content that actually has to be saved is loaded.
-            let (working_hash, disk_mode) = self.hash_working_entry(path)?;
             let known = known_blobs.get(path.as_str()).copied();
-            let same_content = match known {
+            let (same_content, disk_mode) = match known {
                 Some((known_hash, _)) => {
-                    known_hash == working_hash || self.matches_unchunked(path, known_hash)?
+                    let (working_hash, mode) = self.hash_working_entry(path)?;
+                    let same =
+                        known_hash == working_hash || self.matches_unchunked(path, known_hash)?;
+                    (same, mode)
                 }
-                None => false,
+                // Untracked: its bytes are read below anyway, so hashing them
+                // here too would read the file twice. One lstat gives the mode.
+                None => (false, self.observable(disk_mode(&self.work_dir.join(path)))),
             };
             // The mode to record, if a plain restore would not reproduce it.
             // Content is restored by writing bytes over the base's file (or a
@@ -1671,11 +1709,13 @@ pub struct GatherResult {
     /// Explicitly requested paths refused because they are marked with
     /// `ivaldi skip`. Bulk scans exclude skipped paths silently instead.
     pub skipped: Vec<String>,
+    /// Tracked protected files (`.env.example`) a bulk gather left alone;
+    /// they are staged only when named.
+    pub protected: Vec<String>,
 }
 
 /// Manages the persistent allowlist of dotfiles the user has explicitly
 /// confirmed for staging. Stored in `.ivaldi/dotfile-allowlist`.
-#[derive(Clone)]
 pub struct DotfileAllowlist {
     allowed: BTreeSet<String>,
     path: PathBuf,
@@ -2168,6 +2208,7 @@ mod tests {
             .gather_with_progress(
                 &["a.txt", "b.txt", "c.txt", "missing.txt"],
                 &allowlist,
+                &BTreeMap::new(),
                 &mut |p| seen.push(p.to_string()),
             )
             .unwrap();
@@ -2537,6 +2578,11 @@ mod tests {
             .gather_all_with_progress(&PatternCache::new(&[]), &tracked, &mut |_| {})
             .unwrap();
         assert_eq!(result.gathered, vec!["a.txt"]);
+        assert_eq!(
+            result.protected,
+            vec![".env.example"],
+            "reported, not silent"
+        );
         let status = ws.status(Some(tree), &PatternCache::new(&[])).unwrap();
         let env = status.iter().find(|f| f.path == ".env.example").unwrap();
         assert_eq!(
@@ -2544,6 +2590,25 @@ mod tests {
             FileState::Modified,
             "listed, never phantom-deleted"
         );
+
+        // Named explicitly, the tracked file can be updated...
+        let result = ws
+            .gather_with_progress(
+                &[".env.example"],
+                &empty_allowlist(&dir),
+                &tracked,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(result.gathered, vec![".env.example"]);
+        // ...but an untracked one, or repository metadata, never.
+        fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        for path in [".env", ".ivaldi/HEAD"] {
+            assert!(matches!(
+                ws.gather_with_progress(&[path], &empty_allowlist(&dir), &tracked, &mut |_| {}),
+                Err(WorkspaceError::SecurityBlocked(_))
+            ));
+        }
     }
 
     #[test]
@@ -2874,6 +2939,62 @@ mod tests {
         assert_eq!(loaded.staged_mode("bin/run"), Some(fsmerkle::MODE_EXEC));
         assert_eq!(loaded.staged_mode("plain with space"), None);
         assert_eq!(loaded.staged_files().len(), 2);
+
+        // Every entry keeps a plain `<hash> <path>` line, so a binary that
+        // predates modes still reads all of it; the mode rides separately.
+        let text = fs::read_to_string(ivaldi.join("stage/files")).unwrap();
+        assert!(text.contains(&format!("{h} bin/run\n")), "{text}");
+        assert!(text.contains("mode 100755 bin/run\n"), "{text}");
+
+        // The interim `mode <octal> <hash> <path>` form still loads.
+        fs::write(
+            ivaldi.join("stage/files"),
+            format!("mode 100755 {h} old/run\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            StagingArea::load(&ivaldi).staged_mode("old/run"),
+            Some(fsmerkle::MODE_EXEC)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn filemode_off_ignores_exec_bits_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cas) = setup_workspace();
+        let ivaldi = dir.path().join(".ivaldi");
+        let mut cfg = crate::config::Config::new();
+        cfg.set("core.filemode", "false");
+        cfg.save(&ivaldi.join("config")).unwrap();
+        let tree = tree_of(
+            &cas,
+            &[
+                ("plain.txt", "p", MODE_FILE),
+                ("run.sh", "r", fsmerkle::MODE_EXEC),
+            ],
+        );
+        let mut ws = Workspace::new(&cas, dir.path(), &ivaldi);
+        ws.materialize(tree).unwrap();
+        // What exFAT does: every file reads executable, chmod or not.
+        for file in ["plain.txt", "run.sh"] {
+            fs::set_permissions(dir.path().join(file), fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        fs::set_permissions(dir.path().join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        let status = ws.status(Some(tree), &PatternCache::new(&[])).unwrap();
+        assert!(
+            status.iter().all(|f| f.state == FileState::Unmodified),
+            "{status:?}"
+        );
+        // Re-gathering everything keeps the sealed modes.
+        ws.gather(&["plain.txt", "run.sh"], &empty_allowlist(&dir))
+            .unwrap();
+        let sealed = ws
+            .list_tree_blobs(ws.build_seal_tree(Some(tree)).unwrap())
+            .unwrap();
+        assert_eq!(sealed["plain.txt"].1, MODE_FILE);
+        assert_eq!(sealed["run.sh"].1, fsmerkle::MODE_EXEC);
     }
 
     #[test]

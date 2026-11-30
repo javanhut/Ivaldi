@@ -1934,6 +1934,11 @@ pub fn import_fetch_result(
         .map_err(|e| GitRemoteError::Io(e.to_string()))?
         .version
         >= crate::forge::VERBATIM_IMPORT_FORMAT;
+    let mut legacy_trees = if verbatim {
+        load_legacy_import_trees(&repo.ivaldi_dir)
+    } else {
+        BTreeSet::new()
+    };
 
     let mut tree_cache: HashMap<String, B3Hash> = HashMap::new();
     let mut leaf_idx_by_sha: HashMap<String, u64> = HashMap::new();
@@ -2060,6 +2065,7 @@ pub fn import_fetch_result(
         &mut tree_cache,
         &mut submodules_skipped,
         verbatim,
+        &legacy_trees,
     )?;
 
     // Leaves built but not yet landed. Drained by `land_commit_batch` every
@@ -2254,6 +2260,21 @@ pub fn import_fetch_result(
         .save()
         .map_err(|e| GitRemoteError::Io(e.to_string()))?;
     crate::failpoint::fail_point("import.after_mapping_save");
+
+    // Legacy trees this import translated again are verbatim now. After the
+    // mapping is durable: a crash before this only costs one more refetch.
+    let before = legacy_trees.len();
+    legacy_trees.retain(|sha| !tree_cache.contains_key(sha));
+    if legacy_trees.len() != before {
+        let path = repo.ivaldi_dir.join(LEGACY_IMPORT_TREES);
+        let result = if legacy_trees.is_empty() {
+            std::fs::remove_file(&path)
+        } else {
+            let lines: Vec<&str> = legacy_trees.iter().map(String::as_str).collect();
+            crate::atomic_io::atomic_write(&path, (lines.join("\n") + "\n").as_bytes())
+        };
+        result.map_err(|e| GitRemoteError::Io(e.to_string()))?;
+    }
 
     // Tags land last: every one names a seal, so they can only be resolved
     // once the leaves exist. Nothing is gated on `--include-tags` here — a tag
@@ -2557,6 +2578,53 @@ fn imported_entry_name(entry: &TreeEntry, verbatim: bool) -> Option<String> {
     }
 }
 
+/// `.ivaldi/legacy-import-trees`: Git trees a repository translated under the
+/// legacy import policy before `migrate` moved it to
+/// `forge::VERBATIM_IMPORT_FORMAT`. One SHA-1 per line.
+///
+/// Their mappings stay (upload reuses them to emit an untouched directory as
+/// the exact Git tree it came from, dotfiles included), but a format-4 import
+/// never reuses them: a negotiated fetch that left one out is retried in full
+/// (`GitRemoteError::MissingObject`), so the tree is translated again under
+/// the verbatim policy, and drops off this list.
+pub const LEGACY_IMPORT_TREES: &str = "legacy-import-trees";
+
+/// Record every Git tree the mapping holds, for a migration to the verbatim
+/// import policy. Returns how many were recorded.
+pub fn record_legacy_import_trees(ivaldi_dir: &Path) -> std::io::Result<usize> {
+    let cas = crate::cas::FileCas::new(ivaldi_dir.join("objects"))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let store = crate::fsmerkle::FsStore::new(&cas);
+    let mapping = crate::remote::HashMapping::new(ivaldi_dir);
+    let trees: Vec<&str> = mapping
+        .entries()
+        .filter(|(_, b3)| {
+            // Commits map to leaves (not CAS objects); blobs are told apart
+            // by their header or chunk marker; anything else that parses as a
+            // directory is a tree.
+            crate::cas::Cas::get(&cas, *b3).is_ok_and(|data| {
+                !data.starts_with(b"blob ")
+                    && !crate::filechunk::is_chunked_root(&data)
+                    && store.load_tree(*b3).is_ok()
+            })
+        })
+        .map(|(sha1, _)| sha1)
+        .collect();
+    if !trees.is_empty() {
+        crate::atomic_io::atomic_write(
+            &ivaldi_dir.join(LEGACY_IMPORT_TREES),
+            (trees.join("\n") + "\n").as_bytes(),
+        )?;
+    }
+    Ok(trees.len())
+}
+
+fn load_legacy_import_trees(ivaldi_dir: &Path) -> BTreeSet<String> {
+    std::fs::read_to_string(ivaldi_dir.join(LEGACY_IMPORT_TREES))
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
 /// One git tree awaiting translation, with the path it was first reached by.
 struct PlannedTree {
     sha: String,
@@ -2586,6 +2654,7 @@ fn import_trees(
     tree_cache: &mut HashMap<String, B3Hash>,
     submodules_skipped: &mut std::collections::BTreeSet<String>,
     verbatim: bool,
+    legacy_trees: &BTreeSet<String>,
 ) -> Result<(), GitRemoteError> {
     let mut heights: HashMap<String, usize> = HashMap::new();
     let mut levels: Vec<Vec<PlannedTree>> = Vec::new();
@@ -2593,6 +2662,7 @@ fn import_trees(
         let mut plan = TreePlan {
             objects,
             mapping,
+            legacy_trees,
             cas,
             tree_cache,
             heights: &mut heights,
@@ -2634,6 +2704,8 @@ fn import_trees(
 struct TreePlan<'a> {
     objects: &'a HashMap<String, GitObject>,
     mapping: &'a crate::remote::HashMapping,
+    /// Trees never reused from `mapping` (see [`LEGACY_IMPORT_TREES`]).
+    legacy_trees: &'a BTreeSet<String>,
     cas: &'a dyn crate::cas::Cas,
     tree_cache: &'a mut HashMap<String, B3Hash>,
     heights: &'a mut HashMap<String, usize>,
@@ -2663,8 +2735,11 @@ impl TreePlan<'_> {
 
         let Some(object) = self.objects.get(sha) else {
             // An unchanged subtree a negotiated fetch didn't resend: reuse
-            // the tree it was imported as.
-            if let Some(hash) = stored_object(self.mapping, self.cas, sha) {
+            // the tree it was imported as, unless that was under the legacy
+            // policy; then the full refetch this error triggers resends it.
+            if !self.legacy_trees.contains(sha)
+                && let Some(hash) = stored_object(self.mapping, self.cas, sha)
+            {
                 self.tree_cache.insert(sha.to_string(), hash);
                 return Ok(0);
             }

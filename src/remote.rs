@@ -168,6 +168,13 @@ impl HashMapping {
             .is_some_and(|blake3| self.verified_sha1.get(sha1) == Some(blake3))
     }
 
+    /// Every `(sha1, blake3)` mapping.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, B3Hash)> {
+        self.sha1_to_blake3
+            .iter()
+            .map(|(sha1, b3)| (sha1.as_str(), *b3))
+    }
+
     /// Number of mappings.
     pub fn len(&self) -> usize {
         self.sha1_to_blake3.len()

@@ -1120,3 +1120,36 @@ fn chmod_only_changes_are_tracked_sealed_and_shelved() {
     );
     assert!(path.join("side.txt").exists());
 }
+
+/// Carrying an uncommitted edit through a fuse keeps the exec bit the fuse
+/// brought in, instead of rewriting the file as a plain one.
+#[cfg(unix)]
+#[test]
+fn fuse_carry_keeps_the_fused_exec_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    forge_with_identity(path);
+    std::fs::write(path.join("tool.sh"), "t\n").unwrap();
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    seal_all(path, "init");
+    ivaldi_ok(path, &["timeline", "create", "feat"]);
+    std::fs::set_permissions(path.join("tool.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(path.join("f.txt"), "f\n").unwrap();
+    ivaldi_ok(path, &["gather", "tool.sh", "f.txt"]);
+    ivaldi_ok(path, &["seal", "feat"]);
+    ivaldi_ok(path, &["timeline", "switch", "main"]);
+
+    std::fs::write(path.join("tool.sh"), "t\ndirty\n").unwrap();
+    ivaldi_ok(path, &["fuse", "feat"]);
+    let mode = std::fs::metadata(path.join("tool.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0, "the fused exec bit was dropped");
+    assert_eq!(
+        read(path, "tool.sh"),
+        "t\ndirty\n",
+        "the uncommitted edit came through"
+    );
+}

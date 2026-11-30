@@ -45,7 +45,13 @@ surprises users coming from git:
 - **`ivaldi gather --allow-all`** confirms all pending dotfiles in one go.
 - **Security-blocked files cannot be staged at all.** `.env`, `.env.*`,
   and `.venv` are hard-blocked; neither the allowlist nor `--allow-all`
-  overrides this. Staging one is an error, not a prompt.
+  overrides this. Staging one is an error, not a prompt. The one exception
+  is a file history already tracks (say an imported `.env.example`): naming
+  it (`ivaldi gather .env.example`) stages a change to it, while `gather .`
+  leaves it at its sealed version and says so.
+- **Repository metadata is never tracked.** Paths under `.ivaldi` or `.git`
+  (any depth, any case) are refused by gather, dropped by import, and never
+  written or removed by a checkout.
 - Adding `.*` to `.ivaldiignore` is unnecessary — the dotfile gate already
   covers hidden files; the ignore file is for non-hidden paths like
   `build/` or `*.log` (managed with `ivaldi exclude <pattern>`).

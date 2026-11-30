@@ -357,6 +357,31 @@ fn oops_crash_windows_converge_on_retry() {
     }
 }
 
+/// A crash after `oops` moved the head must not make the retry forget which
+/// tree it was leaving: a dotfile only the undone fuse tracked still goes.
+#[test]
+fn oops_crash_after_head_still_removes_what_only_the_undone_tree_tracked() {
+    let dir = setup_repo();
+    ivaldi_ok(dir.path(), &["timeline", "create", "feature"]);
+    std::fs::write(dir.path().join(".gitattributes"), "* text\n").unwrap();
+    ivaldi_ok(dir.path(), &["gather", "--allow-all", ".gitattributes"]);
+    ivaldi_ok(dir.path(), &["seal", "attrs"]);
+    ivaldi_ok(dir.path(), &["timeline", "switch", "main"]);
+    seal_file(dir.path(), "main.txt", "m\n", "main work");
+    ivaldi_ok(dir.path(), &["fuse", "feature", "to", "main"]);
+    assert!(dir.path().join(".gitattributes").exists());
+
+    let output = ivaldi(dir.path(), Some("oops.after_head"), &["oops"]);
+    assert_aborted(&output, "oops.after_head");
+    ivaldi_ok(dir.path(), &["oops"]);
+    assert!(
+        !dir.path().join(".gitattributes").exists(),
+        "the retry kept a file only the undone fuse tracked"
+    );
+    assert!(!dir.path().join(".ivaldi/restore-from").exists());
+    verify_full_ok(dir.path(), "oops retry");
+}
+
 // ---------------------------------------------------------------------------
 // undo / pluck (pick)
 // ---------------------------------------------------------------------------

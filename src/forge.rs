@@ -85,8 +85,12 @@ pub fn forge(work_dir: &Path) -> Result<ForgeResult, ForgeError> {
     // Stamp the on-disk format so newer repos can be refused by older binaries.
     write_format(&ivaldi_dir).map_err(ForgeError::Io)?;
 
-    // Create default config
-    let config = Config::new();
+    // Create default config. Where the filesystem can't keep exec bits,
+    // exec bits on disk mean nothing; say so once, as git does at init.
+    let mut config = Config::new();
+    if !filesystem_keeps_exec_bits(&ivaldi_dir) {
+        config.set("core.filemode", "false");
+    }
     config
         .save(&ivaldi_dir.join("config"))
         .map_err(|e| ForgeError::Io(std::io::Error::other(e.to_string())))?;
@@ -135,7 +139,7 @@ pub const VERBATIM_IMPORT_FORMAT: u32 = 4;
 /// Oldest Ivaldi version that understands `CURRENT_FORMAT`. Written into
 /// `.ivaldi/FORMAT` purely so the "too new" error can name a version to
 /// install; the actual gate is the format number.
-const MIN_IVALDI: &str = "0.2.0";
+pub(crate) const MIN_IVALDI: &str = "0.1.4";
 
 /// Parsed `.ivaldi/FORMAT`. A missing file means format 0 (repositories
 /// created before FORMAT existed) and is always openable.
@@ -226,6 +230,33 @@ fn check_format_version(ivaldi_dir: &Path) -> Result<(), ForgeError> {
         });
     }
     Ok(())
+}
+
+/// Whether `dir`'s filesystem stores the exec bit: chmod a scratch file off
+/// and on and see that both stick. exFAT and FAT report every file as
+/// executable whatever chmod says. Assumed true where it can't be probed.
+fn filesystem_keeps_exec_bits(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = dir.join("filemode-probe");
+        let keeps = (|| -> std::io::Result<bool> {
+            fs::write(&probe, b"")?;
+            let mode = |perm: u32| -> std::io::Result<u32> {
+                fs::set_permissions(&probe, fs::Permissions::from_mode(perm))?;
+                Ok(fs::metadata(&probe)?.permissions().mode() & 0o111)
+            };
+            Ok(mode(0o644)? == 0 && mode(0o755)? != 0)
+        })()
+        .unwrap_or(true);
+        let _ = fs::remove_file(&probe);
+        keeps
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
 }
 
 /// Detect a .git/ directory and import basic refs info.
@@ -396,6 +427,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forge_leaves_filemode_on_where_exec_bits_stick() {
+        let dir = tempfile::tempdir().unwrap();
+        forge(dir.path()).unwrap();
+        let cfg = crate::config::Config::load(&dir.path().join(".ivaldi/config")).unwrap();
+        assert_eq!(cfg.get("core.filemode"), None);
+        assert!(!dir.path().join(".ivaldi/filemode-probe").exists());
+    }
+
+    #[test]
     fn forge_creates_structure() {
         let dir = tempfile::tempdir().unwrap();
         let result = forge(dir.path()).unwrap();
@@ -427,6 +467,19 @@ mod tests {
         assert_eq!(fmt.version, CURRENT_FORMAT);
         assert_eq!(fmt.min_ivaldi, MIN_IVALDI);
         check_format(&ivaldi).unwrap(); // current format opens fine
+    }
+
+    /// `min_ivaldi` names a release that can open the format this binary
+    /// writes, so this binary is never older than it.
+    #[test]
+    fn crate_version_is_at_least_min_ivaldi() {
+        let parse = |v: &str| -> Vec<u32> { v.split('.').map(|n| n.parse().unwrap()).collect() };
+        assert!(
+            parse(env!("CARGO_PKG_VERSION")) >= parse(MIN_IVALDI),
+            "crate {} is older than MIN_IVALDI {}",
+            env!("CARGO_PKG_VERSION"),
+            MIN_IVALDI
+        );
     }
 
     #[test]

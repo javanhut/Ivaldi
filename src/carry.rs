@@ -215,6 +215,7 @@ pub fn reapply(
         }
         None => BTreeMap::new(),
     };
+    let mut content_outcomes: BTreeMap<&str, Outcome> = BTreeMap::new();
     let content_paths: std::collections::BTreeSet<&str> = carry
         .workspace_changes
         .iter()
@@ -302,12 +303,45 @@ pub fn reapply(
                     // `base == fused` above already covers (None, None).
                     (None, None) => unreachable!("absent before and after is base == fused"),
                 };
+                let wrote = matches!(
+                    outcome,
+                    Outcome::Clean
+                        | Outcome::Settled
+                        | Outcome::Conflict
+                        | Outcome::KeptDeletedByFuse
+                );
+                // `write` leaves a fresh plain file: give it the fused tree's
+                // exec bit back. A fused link is not re-made over merged text;
+                // the carried `Mode` entry, if any, decides that.
+                if wrote
+                    && let Some(&(_, mode)) = new_modes.get(path)
+                    && mode != crate::fsmerkle::MODE_SYMLINK
+                {
+                    crate::workspace::apply_mode(&full, mode)?;
+                }
+                content_outcomes.insert(path.as_str(), outcome.clone());
                 (path, outcome)
             }
             WorkspaceChange::Mode { path, mode } => {
                 // A chmod is orthogonal to content: it lands on whatever the
                 // fuse (or the carried edit just above) left at the path.
                 let carried = content_paths.contains(path.as_str());
+                // The user's mode belongs with the user's content: when that
+                // content did not come back (conflict markers, fused binary,
+                // a link in the way), the mode stays out too, or marker text
+                // could become a symlink's target.
+                let content_back = content_outcomes.get(path.as_str()).is_some_and(|o| {
+                    matches!(
+                        o,
+                        Outcome::Clean
+                            | Outcome::Settled
+                            | Outcome::AlreadyFused
+                            | Outcome::KeptDeletedByFuse
+                    )
+                });
+                if carried && !content_back {
+                    continue; // reported with its content
+                }
                 let full = crate::workspace::worktree_path(&repo.work_dir, path);
                 let Some(full) = full.filter(|full| fs::symlink_metadata(full).is_ok()) else {
                     if carried {

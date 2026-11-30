@@ -606,3 +606,103 @@ fn import_never_brings_in_repository_metadata() {
     import_fetch_result(&mut repo, &fetch_result("main", &commit, objects)).unwrap();
     assert_eq!(imported_root_names(&repo, dir.path(), &commit), ["a.txt"]);
 }
+
+fn add_tree_entries(
+    objects: &mut HashMap<String, GitObject>,
+    entries: &[(&str, &str, &str)],
+) -> String {
+    let mut data = Vec::new();
+    for (mode, name, sha) in entries {
+        data.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+        data.extend_from_slice(&hex_decode(sha));
+    }
+    let sha = git_object_id(GitObjectKind::Tree, &data);
+    objects.insert(
+        sha.clone(),
+        GitObject {
+            kind: GitObjectKind::Tree,
+            data,
+        },
+    );
+    sha
+}
+
+/// After `migrate` from format 3 to 4, a negotiated fetch that leaves out an
+/// unchanged subtree must not reuse its legacy (dotfile-dropping)
+/// translation: the import asks for the full history instead, and the
+/// subtree comes back with its dotfiles.
+#[test]
+fn migrated_repo_reimports_legacy_subtrees_instead_of_reusing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    ivaldi::forge::forge(dir.path()).unwrap();
+    std::fs::write(
+        dir.path().join(".ivaldi/FORMAT"),
+        "format = 3\nmin_ivaldi = 0.1.2\nfeatures =\n",
+    )
+    .unwrap();
+
+    let mut objects = HashMap::new();
+    let editorconfig = add_blob(&mut objects, b"root = true\n");
+    let lib = add_blob(&mut objects, b"lib");
+    let sub = add_tree_entries(
+        &mut objects,
+        &[
+            ("100644", ".editorconfig", &editorconfig),
+            ("100644", "lib.rs", &lib),
+        ],
+    );
+    let readme1 = add_blob(&mut objects, b"v1");
+    let root1 = add_tree_entries(
+        &mut objects,
+        &[("100644", "README", &readme1), ("40000", "sub", &sub)],
+    );
+    let c1 = add_commit(&mut objects, &root1, &[], "c1");
+    {
+        let mut repo = Repo::open(dir.path()).unwrap();
+        import_fetch_result(&mut repo, &fetch_result("main", &c1, objects.clone())).unwrap();
+    }
+
+    ivaldi::migration::migrate_to_current(dir.path()).unwrap();
+    let legacy = std::fs::read_to_string(dir.path().join(".ivaldi/legacy-import-trees")).unwrap();
+    assert!(legacy.contains(&sub), "{legacy}");
+
+    // c2 changes only README; a negotiated fetch omits `sub` and c1.
+    let readme2 = add_blob(&mut objects, b"v2");
+    let root2 = add_tree_entries(
+        &mut objects,
+        &[("100644", "README", &readme2), ("40000", "sub", &sub)],
+    );
+    let c2 = add_commit(&mut objects, &root2, &[c1.as_str()], "c2");
+    let negotiated: HashMap<String, GitObject> = [&c2, &root2, &readme2]
+        .into_iter()
+        .map(|sha| (sha.clone(), objects[sha].clone()))
+        .collect();
+    let mut repo = Repo::open(dir.path()).unwrap();
+    let err = import_fetch_result(&mut repo, &fetch_result("main", &c2, negotiated)).unwrap_err();
+    assert!(
+        matches!(err, ivaldi::git_remote::GitRemoteError::MissingObject { ref sha, .. } if *sha == sub),
+        "{err}"
+    );
+
+    // The full retry translates `sub` under the verbatim policy.
+    import_fetch_result(&mut repo, &fetch_result("main", &c2, objects)).unwrap();
+    let idx = (0..repo.commit_count())
+        .find(|&i| repo.get_leaf(i).unwrap().unwrap().meta.get("git.sha1") == Some(&c2))
+        .unwrap();
+    let tree = repo.get_leaf(idx).unwrap().unwrap().tree_root;
+    let cas = ivaldi::cas::FileCas::new(dir.path().join(".ivaldi/objects")).unwrap();
+    let files = ivaldi::fsmerkle::FsStore::new(&cas)
+        .tree_blobs(Some(tree))
+        .unwrap();
+    assert!(
+        files.contains_key("sub/.editorconfig"),
+        "{:?}",
+        files.keys()
+    );
+    assert!(
+        !dir.path().join(".ivaldi/legacy-import-trees").exists()
+            || !std::fs::read_to_string(dir.path().join(".ivaldi/legacy-import-trees"))
+                .unwrap()
+                .contains(&sub)
+    );
+}

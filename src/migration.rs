@@ -120,10 +120,16 @@ pub fn migrate_to_current(work_dir: &Path) -> Result<MigrationReport, MigrationE
             .map_err(|e| MigrationError::Verification(e.to_string()))?;
         drop(repo);
 
+        // Imports switch to the verbatim policy at format 4: note which
+        // stored trees were translated under the old one, so a later import
+        // fetches them again instead of reusing them (`git_remote`).
+        if source.version < forge::VERBATIM_IMPORT_FORMAT {
+            crate::git_remote::record_legacy_import_trees(&ivaldi)?;
+        }
         crate::failpoint::fail_point("migration.before_format");
         let body = format!(
             "format = {CURRENT_FORMAT}\nmin_ivaldi = {}\nfeatures =\nmigrated_from = {}\n",
-            env!("CARGO_PKG_VERSION"),
+            forge::MIN_IVALDI,
             source.version
         );
         crate::atomic_io::atomic_write(&ivaldi.join("FORMAT"), body.as_bytes())?;

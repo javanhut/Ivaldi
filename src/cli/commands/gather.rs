@@ -106,7 +106,7 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
         let bar = (!quiet && on_disk.len() > 1)
             .then(|| crate::progress::file_bar(on_disk.len() as u64, "Gathering"));
         let result = ws
-            .gather_scanned_with_progress(&files, dotfiles, &mut |_path| {
+            .gather_scanned_with_progress(&files, dotfiles, &parent_tree_files, &mut |_path| {
                 if let Some(b) = &bar {
                     b.inc(1);
                 }
@@ -127,6 +127,17 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
             }
         }
 
+        if !quiet && !result.protected.is_empty() {
+            eprintln!(
+                "Left {} tracked protected file(s) at their sealed version:",
+                result.protected.len()
+            );
+            for path in &result.protected {
+                eprintln!("  {}", path);
+            }
+            eprintln!("  Use 'ivaldi gather <file>' to stage a change to one");
+        }
+
         if !quiet && !result.needs_confirmation.is_empty() {
             eprintln!(
                 "Skipped {} hidden (dot) file(s):",
@@ -138,18 +149,11 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
             eprintln!("  Use 'ivaldi gather <file>' to stage specific dotfiles");
         }
     } else {
-        // A tracked dotfile was confirmed when it was first sealed, here or
-        // on whichever peer sealed it: don't ask again. Only for this run —
-        // the saved allowlist records what the user confirmed, nothing more.
-        let mut gate = allowlist.clone();
-        for path in parent_tree_files.keys() {
-            gate.allow(path);
-        }
         let refs: Vec<&str> = args.files.iter().map(|s| s.as_str()).collect();
         let bar = (!quiet && refs.len() > 1)
             .then(|| crate::progress::file_bar(refs.len() as u64, "Gathering"));
         let result = ws
-            .gather_with_progress(&refs, &gate, &mut |_path| {
+            .gather_with_progress(&refs, &allowlist, &parent_tree_files, &mut |_path| {
                 if let Some(b) = &bar {
                     b.inc(1);
                 }
