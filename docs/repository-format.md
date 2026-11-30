@@ -8,8 +8,8 @@ upgrades.
 `forge` writes `.ivaldi/FORMAT` as plain `key = value` lines:
 
 ```
-format = 2
-min_ivaldi = 0.1.2
+format = 4
+min_ivaldi = 0.2.0
 features =
 ```
 
@@ -42,6 +42,18 @@ simple version comparison:
   read/write and never receive HAMT objects, so **no migration is needed** —
   the older format is a permanent citizen, not a deprecated one. A binary too
   old to know format 2 refuses such repositories via `FormatTooNew`.
+- **Format 3** — files larger than the chunking threshold are stored as chunk
+  trees (see [filechunk.md](filechunk.md)).
+- **Format 4** — Git import keeps every tree entry under its own name:
+  dotfiles are imported, and `.gitignore` stays `.gitignore` (read as an
+  ignore file alongside `.ivaldiignore`). The GitHub REST importer also keeps
+  exec bits and symlinks. No encoding changed. The bump exists so that every
+  seal one repository imports follows one policy: format-3 repositories keep
+  the legacy policy (dotfiles other than `.gitignore` dropped, `.gitignore`
+  renamed to `.ivaldiignore`), and a binary that only knows that policy
+  refuses a format-4 repository instead of importing into it. `ivaldi migrate`
+  moves a repository to format 4. Seals imported before the migration are not
+  re-imported; only later imports keep dotfiles.
 
 ## Bumping the format
 

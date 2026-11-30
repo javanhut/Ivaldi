@@ -165,6 +165,12 @@ pub(super) fn import_commit_history_into(
     let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
     let store = FsStore::new(&cas);
     let mut hash_mapping = HashMapping::new(&repo.ivaldi_dir);
+    // Format-4 imports keep exec bits and symlinks, matching the smart-HTTP
+    // importer; older repositories keep flattening so their imports agree.
+    let keep_modes = crate::forge::read_format(&repo.ivaldi_dir)
+        .map_err(|e| SyncError::Other(e.to_string()))?
+        .version
+        >= crate::forge::VERBATIM_IMPORT_FORMAT;
 
     // --- Phase 1: ensure timeline ref + diff commits against the mapping ---
     ensure_timeline_ref(repo, local_timeline)?;
@@ -251,6 +257,7 @@ pub(super) fn import_commit_history_into(
                     tree_sha,
                     &prefetched_trees,
                     &hash_mapping,
+                    keep_modes,
                 )?;
                 tree_cache.insert(tree_sha.clone(), tree_hash);
                 tree_hash
@@ -519,6 +526,7 @@ fn find_leaf_idx_by_hash(repo: &Repo, b3: B3Hash) -> Option<u64> {
 /// Import phase 4 helper: resolve a commit's Git tree to an Ivaldi Merkle
 /// tree using only the hash mapping — pure lookups, NO blob content reads.
 /// Falls back to a live tree fetch when the pre-fetch failed.
+#[allow(clippy::too_many_arguments)]
 fn ivaldi_tree_for_commit(
     client: &GitHubClient,
     owner: &str,
@@ -527,7 +535,9 @@ fn ivaldi_tree_for_commit(
     tree_sha: &str,
     prefetched_trees: &HashMap<String, TreeResponse>,
     hash_mapping: &HashMapping,
+    keep_modes: bool,
 ) -> Result<B3Hash, SyncError> {
+    use crate::fsmerkle::{MODE_EXEC, MODE_FILE, MODE_SYMLINK};
     // Look up pre-fetched tree, fall back to live fetch
     let tree = match prefetched_trees.get(tree_sha) {
         Some(t) => t.clone(),
@@ -537,14 +547,19 @@ fn ivaldi_tree_for_commit(
     // Build hash map from tree entries — pure HashMap lookups, zero disk I/O.
     // A blob with no local mapping means its download was never scheduled or
     // failed; committing a tree without it would silently drop the file.
-    let mut hash_file_map: BTreeMap<String, B3Hash> = BTreeMap::new();
+    let mut hash_file_map: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
     for entry in &tree.tree {
         if entry.entry_type != "blob" {
             continue;
         }
+        let mode = match entry.mode.as_str() {
+            "100755" if keep_modes => MODE_EXEC,
+            "120000" if keep_modes => MODE_SYMLINK,
+            _ => MODE_FILE,
+        };
         match hash_mapping.get_blake3(&entry.sha) {
             Some(b3) => {
-                hash_file_map.insert(entry.path.clone(), b3);
+                hash_file_map.insert(entry.path.clone(), (b3, mode));
             }
             None => {
                 return Err(SyncError::Other(format!(
@@ -557,7 +572,7 @@ fn ivaldi_tree_for_commit(
     }
 
     // Build Merkle tree from hashes only — NO blob content reads
-    Ok(store.build_tree_from_hash_map(&hash_file_map)?)
+    Ok(store.build_tree_from_entries(&hash_file_map)?)
 }
 
 /// Import phase 4 helper: build an Ivaldi leaf mirroring a GitHub commit

@@ -133,8 +133,26 @@ impl StatusView {
         let mut ws = Workspace::new(&ctx.repo.cas, &ctx.work_dir, &ctx.ivaldi_dir);
         ws.staging = StagingArea::load(&ctx.ivaldi_dir);
         let ignore = ignore::load_pattern_cache(&ctx.work_dir);
+        // Tracked dotfiles are re-gathered like any other tracked file.
+        let head = match ctx
+            .repo
+            .current_timeline()
+            .and_then(|t| ctx.repo.get_timeline_head(&t))
+        {
+            Ok(Some(idx)) => match ctx.repo.get_leaf(idx) {
+                Ok(leaf) => leaf,
+                Err(e) => return Action::Error(format!("Failed to load tip: {}", e)),
+            },
+            Ok(None) => None,
+            Err(e) => return Action::Error(format!("Failed to read timeline: {}", e)),
+        };
+        let tracked = match head.map(|leaf| ws.list_tree_files(leaf.tree_root)) {
+            Some(Ok(files)) => files,
+            Some(Err(e)) => return Action::Error(format!("Failed to read tip tree: {}", e)),
+            None => Default::default(),
+        };
 
-        match ws.gather_all(&ignore) {
+        match ws.gather_all_with_progress(&ignore, &tracked, &mut |_| {}) {
             Ok(result) => {
                 if let Err(e) = ws.staging.save(&ctx.ivaldi_dir) {
                     return Action::Error(format!("Failed to save staging: {}", e));

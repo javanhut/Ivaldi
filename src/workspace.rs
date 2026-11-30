@@ -70,6 +70,11 @@ pub fn normalize_rel_path(path: &str) -> String {
 pub struct StagingArea {
     /// Files staged for addition or modification: path → content hash.
     staged: BTreeMap<String, B3Hash>,
+    /// Tree mode observed when a staged path was gathered. Absent when it
+    /// could not be observed (a stage file from an older binary, a shelf
+    /// restore, a platform without exec bits): the seal then falls back to
+    /// the disk, then to the parent's mode.
+    modes: BTreeMap<String, u32>,
     /// Paths staged for deletion in the next seal.
     deletions: BTreeSet<String>,
 }
@@ -82,9 +87,23 @@ impl StagingArea {
     /// Stage a file by path and content hash. Cancels any pending deletion
     /// for the same path.
     pub fn stage(&mut self, path: impl Into<String>, hash: B3Hash) {
+        self.stage_with_mode(path, hash, None);
+    }
+
+    /// Like [`Self::stage`], also recording the tree mode seen on disk.
+    pub fn stage_with_mode(&mut self, path: impl Into<String>, hash: B3Hash, mode: Option<u32>) {
         let p = normalize_rel_path(&path.into());
         self.deletions.remove(&p);
+        match mode {
+            Some(mode) => self.modes.insert(p.clone(), mode),
+            None => self.modes.remove(&p),
+        };
         self.staged.insert(p, hash);
+    }
+
+    /// The mode recorded when `path` was staged, if one was observed.
+    pub fn staged_mode(&self, path: &str) -> Option<u32> {
+        self.modes.get(&normalize_rel_path(path)).copied()
     }
 
     /// Stage a path for deletion in the next seal. Cancels any pending
@@ -92,6 +111,7 @@ impl StagingArea {
     pub fn stage_deletion(&mut self, path: impl Into<String>) {
         let p = normalize_rel_path(&path.into());
         self.staged.remove(&p);
+        self.modes.remove(&p);
         self.deletions.insert(p);
     }
 
@@ -99,6 +119,7 @@ impl StagingArea {
     /// deletion). Returns true if anything was actually removed.
     pub fn unstage(&mut self, path: &str) -> bool {
         let path = normalize_rel_path(path);
+        self.modes.remove(&path);
         let was_staged = self.staged.remove(&path).is_some();
         let was_deletion = self.deletions.remove(&path);
         was_staged || was_deletion
@@ -107,6 +128,7 @@ impl StagingArea {
     /// Clear all staged additions and deletions.
     pub fn clear(&mut self) {
         self.staged.clear();
+        self.modes.clear();
         self.deletions.clear();
     }
 
@@ -144,6 +166,7 @@ impl StagingArea {
     ///
     /// Format is line-oriented and human-readable:
     /// - `<hash> <path>` for additions/modifications (existing format)
+    /// - `mode <octal> <hash> <path>` for the same with an observed mode
     /// - `del <path>` for deletions (new)
     pub fn save(&self, ivaldi_dir: &Path) -> Result<(), std::io::Error> {
         let stage_dir = ivaldi_dir.join("stage");
@@ -153,7 +176,10 @@ impl StagingArea {
         let mut content = String::new();
 
         for (path, hash) in &self.staged {
-            content.push_str(&format!("{} {}\n", hash, path));
+            match self.modes.get(path) {
+                Some(mode) => content.push_str(&format!("mode {:o} {} {}\n", mode, hash, path)),
+                None => content.push_str(&format!("{} {}\n", hash, path)),
+            }
         }
         for path in &self.deletions {
             content.push_str(&format!("del {}\n", path));
@@ -180,6 +206,13 @@ impl StagingArea {
             }
             if let Some(rest) = line.strip_prefix("del ") {
                 staging.stage_deletion(rest);
+            } else if let Some(rest) = line.strip_prefix("mode ")
+                && let Some((mode_str, rest)) = rest.split_once(' ')
+                && let Ok(mode) = u32::from_str_radix(mode_str, 8)
+                && let Some((hash_str, path)) = rest.split_once(' ')
+                && let Some(hash) = B3Hash::from_hex(hash_str)
+            {
+                staging.stage_with_mode(path, hash, Some(mode));
             } else if let Some((hash_str, path)) = line.split_once(' ')
                 && let Some(hash) = B3Hash::from_hex(hash_str)
             {
@@ -192,9 +225,70 @@ impl StagingArea {
 
 struct PreparedFile {
     hash: B3Hash,
+    mode: Option<u32>,
     before: Option<Stamp>,
     after: Option<Stamp>,
     observed: Option<u64>,
+}
+
+/// The bytes a symlink stores: its target, unresolved, exactly as git keeps
+/// it. Reading through the link instead would seal the target's contents.
+fn symlink_target_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let target = fs::read_link(path)?;
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = target.to_string_lossy().replace('\\', "/").into_bytes();
+    Ok(bytes)
+}
+
+/// `symlink_target_bytes` when `path` is a symlink, `None` otherwise.
+fn symlink_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        symlink_target_bytes(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Tree mode of a regular file from its metadata. `None` where the platform
+/// has no exec bit, so the seal keeps whatever mode the parent recorded.
+fn file_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(if meta.permissions().mode() & 0o111 != 0 {
+            fsmerkle::MODE_EXEC
+        } else {
+            fsmerkle::MODE_FILE
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Tree mode of whatever is at `path` now, if observable here.
+fn disk_mode(path: &Path) -> Option<u32> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        Some(fsmerkle::MODE_SYMLINK)
+    } else if meta.is_file() {
+        file_mode(&meta)
+    } else {
+        None
+    }
+}
+
+/// The working-tree bytes `path` is tracked as: a symlink's target, or the
+/// file's contents.
+fn read_working_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    match symlink_bytes(path)? {
+        Some(bytes) => Ok(bytes),
+        None => fs::read(path),
+    }
 }
 
 /// Stream a file of `size` bytes into the chunked encoding, storing its
@@ -254,11 +348,30 @@ fn prepare_file(
     before: Option<Stamp>,
     cached: Option<B3Hash>,
 ) -> Result<PreparedFile, WorkspaceError> {
+    // One lstat: decides symlink vs file and yields the exec bit, so the
+    // cached fast path below still never opens the file.
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        let target = symlink_target_bytes(path)?;
+        let hash = BlobNode::hash_content(&target);
+        if !cas.has(hash)? {
+            cas.put(hash, &BlobNode::canonical_bytes(&target))?;
+        }
+        return Ok(PreparedFile {
+            hash,
+            mode: Some(fsmerkle::MODE_SYMLINK),
+            before: None,
+            after: None,
+            observed: None,
+        });
+    }
+    let mode = file_mode(&meta);
     if let Some(hash) = cached
         && cas.has(hash)?
     {
         return Ok(PreparedFile {
             hash,
+            mode,
             before,
             after: None,
             observed: None,
@@ -281,6 +394,7 @@ fn prepare_file(
     };
     Ok(PreparedFile {
         hash,
+        mode,
         before,
         after: Stamp::read(path),
         observed: Some(observed),
@@ -329,6 +443,31 @@ impl<'a> Workspace<'a> {
         Ok((files, dotfiles))
     }
 
+    /// Working-tree paths to compare against `tracked` (a tree's
+    /// `path → hash` listing), plus untracked dotfiles awaiting confirmation.
+    ///
+    /// Ignore rules and the dotfile gate only decide what *becomes* tracked.
+    /// A tracked path present on disk is always listed, whatever its name,
+    /// so it reads as unmodified, modified, or truly deleted — never as
+    /// deleted merely because the walk filtered it out.
+    pub fn scan_tracked(
+        &self,
+        ignore: &PatternCache,
+        tracked: &BTreeMap<String, B3Hash>,
+    ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+        let (files, mut dotfiles) = self.scan_with_dotfiles(ignore)?;
+        let mut all: BTreeSet<String> = files.into_iter().collect();
+        for path in tracked.keys() {
+            if !all.contains(path)
+                && fs::symlink_metadata(self.work_dir.join(path)).is_ok_and(|m| !m.is_dir())
+            {
+                all.insert(path.clone());
+            }
+        }
+        dotfiles.retain(|path| !tracked.contains_key(path));
+        Ok((all.into_iter().collect(), dotfiles))
+    }
+
     fn scan_dir(
         &self,
         dir: &Path,
@@ -362,6 +501,11 @@ impl<'a> Workspace<'a> {
                 }
                 self.scan_dir(&entry.path(), &rel_path, ignore, files, dotfiles)?;
             } else if file_type.is_file() {
+                // ponytail: untracked symlinks stay out of the walk (gather .
+                // skips them, switches leave them alone) because shelves and
+                // snapshots can't yet record a change as a link. Tracked
+                // ones join through `scan_tracked`; first-class untracked
+                // links need a link kind in `shelf::WorkspaceChange`.
                 if name.starts_with('.')
                     && name != ".ivaldiignore"
                     && !crate::ignore::is_security_blocked(&rel_path)
@@ -421,7 +565,9 @@ impl<'a> Workspace<'a> {
             }
 
             let full_path = self.work_dir.join(path);
-            let metadata = match fs::metadata(&full_path) {
+            // lstat: a symlink to a directory is staged as a link, not
+            // expanded through.
+            let metadata = match fs::symlink_metadata(&full_path) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(WorkspaceError::Io(e)),
@@ -513,7 +659,11 @@ impl<'a> Workspace<'a> {
                 let before = Stamp::read(&full_path);
                 let size = match &before {
                     Some(stamp) => stamp.size(),
-                    None => fs::metadata(&full_path).map_err(WorkspaceError::Io)?.len(),
+                    // No stamp: a symlink (size of its target text) or a
+                    // platform without stamps. Never follow the link here.
+                    None => fs::symlink_metadata(&full_path)
+                        .map_err(WorkspaceError::Io)?
+                        .len(),
                 };
                 if !jobs.is_empty() && bytes.saturating_add(size) > 16 * 1024 * 1024 {
                     break;
@@ -548,7 +698,7 @@ impl<'a> Workspace<'a> {
                 .record(rel, file.before, file.after, file.hash, observed);
         }
         on(rel);
-        self.staging.stage(rel, file.hash);
+        self.staging.stage_with_mode(rel, file.hash, file.mode);
     }
 
     fn stage_path(&mut self, rel: &str, on: &mut dyn FnMut(&str)) -> Result<(), WorkspaceError> {
@@ -577,7 +727,9 @@ impl<'a> Workspace<'a> {
             }
 
             let full_path = self.work_dir.join(path);
-            let metadata = match fs::metadata(&full_path) {
+            // lstat: a symlink to a directory is staged as a link, not
+            // expanded through.
+            let metadata = match fs::symlink_metadata(&full_path) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(WorkspaceError::Io(e)),
@@ -608,32 +760,45 @@ impl<'a> Workspace<'a> {
     /// Dotfiles are auto-excluded by the ignore cache during scan.
     /// Returns a `GatherResult` with skipped dotfiles in `needs_confirmation`
     /// so the caller can report them to the user.
+    /// Nothing is treated as tracked; with a parent tree use
+    /// [`Workspace::gather_all_with_progress`].
     pub fn gather_all(&mut self, ignore: &PatternCache) -> Result<GatherResult, WorkspaceError> {
-        self.gather_all_with_progress(ignore, &mut |_| {})
+        self.gather_all_with_progress(ignore, &BTreeMap::new(), &mut |_| {})
     }
 
-    /// Like [`Workspace::gather_all`], but invokes `on` with each gathered
-    /// path right after its content is stored in the CAS.
+    /// Like [`Workspace::gather_all`] against the parent's `tracked` files
+    /// (so tracked dotfiles are re-gathered), invoking `on` with each
+    /// gathered path right after its content is stored in the CAS.
     pub fn gather_all_with_progress(
         &mut self,
         ignore: &PatternCache,
+        tracked: &BTreeMap<String, B3Hash>,
         on: &mut dyn FnMut(&str),
     ) -> Result<GatherResult, WorkspaceError> {
-        let (files, dotfiles) = self.scan_with_dotfiles(ignore)?;
+        let (files, dotfiles) = self.scan_tracked(ignore, tracked)?;
         self.gather_scanned_with_progress(&files, dotfiles, on)
     }
 
     /// Reuse the CLI's scan for staging, deletion detection and progress.
+    /// `files` must come from [`Workspace::scan_tracked`].
     pub fn gather_scanned_with_progress(
         &mut self,
         files: &[String],
         dotfiles: Vec<String>,
         on: &mut dyn FnMut(&str),
     ) -> Result<GatherResult, WorkspaceError> {
-        let allowlist = DotfileAllowlist::load(&self.ivaldi_dir);
+        let mut allowlist = DotfileAllowlist::load(&self.ivaldi_dir);
+        // The scan lists a dotfile only once it is tracked: it was confirmed
+        // when first sealed, here or on whichever peer sealed it.
+        for path in files {
+            allowlist.allow(path);
+        }
+        // A tracked security-blocked file (an imported `.env.example`) is
+        // listed so it never reads as deleted, but `gather .` leaves it at
+        // its sealed version instead of failing on the hard block.
         let paths: Vec<&str> = files
             .iter()
-            .filter(|p| !self.skipped.covers(p))
+            .filter(|p| !self.skipped.covers(p) && !crate::ignore::is_security_blocked(p))
             .map(String::as_str)
             .collect();
         let result = self.gather_with_progress(&paths, &allowlist, on)?;
@@ -679,33 +844,42 @@ impl<'a> Workspace<'a> {
     /// rather than silently dropped.
     pub fn build_seal_tree(&self, parent_tree: Option<B3Hash>) -> Result<B3Hash, WorkspaceError> {
         let store = FsStore::new(self.cas);
-        let mut file_map: BTreeMap<String, B3Hash> = BTreeMap::new();
+        // Modes ride along: an inherited file keeps its exec bit or symlink
+        // mode instead of being flattened to a plain file.
+        let mut file_map: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
 
         if let Some(parent_hash) = parent_tree
             && parent_hash != B3Hash::ZERO
         {
-            self.collect_tree_files(&store, parent_hash, "", &mut file_map)?;
+            self.collect_tree_blobs(&store, parent_hash, "", &mut file_map)?;
         }
 
         for path in self.staging.staged_deletions() {
             file_map.remove(path);
         }
         for (path, hash) in self.staging.staged_files() {
+            let parent = file_map.get(path).copied();
             // Unchanged content sealed whole before a format-3 migration
             // keeps its old hash rather than being re-encoded as a change.
-            if let Some(&parent) = file_map.get(path)
-                && parent != *hash
+            if let Some((parent_hash, _)) = parent
+                && parent_hash != *hash
                 && store
-                    .same_content_as_unchunked(parent, *hash)
+                    .same_content_as_unchunked(parent_hash, *hash)
                     .map_err(WorkspaceError::FsMerkle)?
             {
                 continue;
             }
-            file_map.insert(path.clone(), *hash);
+            let mode = self
+                .staging
+                .staged_mode(path)
+                .or_else(|| disk_mode(&self.work_dir.join(path)))
+                .or(parent.map(|(_, mode)| mode))
+                .unwrap_or(fsmerkle::MODE_FILE);
+            file_map.insert(path.clone(), (*hash, mode));
         }
 
         store
-            .build_tree_from_hash_map(&file_map)
+            .build_tree_from_entries(&file_map)
             .map_err(WorkspaceError::FsMerkle)
     }
 
@@ -777,14 +951,6 @@ impl<'a> Workspace<'a> {
         last_tree: Option<B3Hash>,
         ignore: &PatternCache,
     ) -> Result<Vec<WorkspaceFile>, WorkspaceError> {
-        // Paths marked with `ivaldi skip` are hidden from status entirely.
-        let disk_files: Vec<String> = self
-            .scan(ignore)?
-            .into_iter()
-            .filter(|path| !self.skipped.covers(path))
-            .collect();
-        let mut result = Vec::new();
-
         // Build set of known files from last seal
         let mut known_files: BTreeMap<String, B3Hash> = BTreeMap::new();
         if let Some(tree_hash) = last_tree
@@ -793,6 +959,15 @@ impl<'a> Workspace<'a> {
             let store = FsStore::new(self.cas);
             self.collect_tree_files(&store, tree_hash, "", &mut known_files)?;
         }
+
+        // Paths marked with `ivaldi skip` are hidden from status entirely.
+        let disk_files: Vec<String> = self
+            .scan_tracked(ignore, &known_files)?
+            .0
+            .into_iter()
+            .filter(|path| !self.skipped.covers(path))
+            .collect();
+        let mut result = Vec::new();
 
         let disk_set: BTreeSet<&str> = disk_files.iter().map(|s| s.as_str()).collect();
 
@@ -840,6 +1015,10 @@ impl<'a> Workspace<'a> {
     /// Hash with bounded memory; repeated status/gather share the stat cache.
     fn hash_working_file(&self, path: &str) -> Result<B3Hash, WorkspaceError> {
         let full_path = self.work_dir.join(path);
+        // A symlink hashes as its target text; it has no stamp to cache by.
+        if let Some(target) = symlink_bytes(&full_path)? {
+            return Ok(BlobNode::hash_content(&target));
+        }
         let before = Stamp::read(&full_path);
         if let Some(hash) = self.file_cache.borrow().lookup(path, &before) {
             return Ok(hash);
@@ -899,14 +1078,29 @@ impl<'a> Workspace<'a> {
     /// non-ignored files that aren't in the tree. Ignored files (build
     /// artifacts, editor swap files, etc.) are left untouched so a timeline
     /// switch doesn't wipe out unrelated working state.
+    ///
+    /// Use [`Self::materialize_from`] when the head is moving off another
+    /// tree, so files only that tree tracked (dotfiles included) go too.
     pub fn materialize(&self, tree_hash: B3Hash) -> Result<(), WorkspaceError> {
-        let ignore = crate::ignore::load_pattern_cache(&self.work_dir);
-        self.materialize_with_ignore(tree_hash, &ignore)
+        self.materialize_from(None, tree_hash)
     }
 
-    /// Like [`Self::materialize`] but with a caller-supplied ignore cache.
+    /// Materialize `tree_hash` over a working tree that was checked out at
+    /// `from`. Paths `from` tracks that `tree_hash` lacks are removed even
+    /// when the ignore rules hide them (a tracked dotfile, say).
+    pub fn materialize_from(
+        &self,
+        from: Option<B3Hash>,
+        tree_hash: B3Hash,
+    ) -> Result<(), WorkspaceError> {
+        let ignore = crate::ignore::load_pattern_cache(&self.work_dir);
+        self.materialize_with_ignore(from, tree_hash, &ignore)
+    }
+
+    /// Like [`Self::materialize_from`] but with a caller-supplied ignore cache.
     pub fn materialize_with_ignore(
         &self,
+        from: Option<B3Hash>,
         tree_hash: B3Hash,
         ignore: &PatternCache,
     ) -> Result<(), WorkspaceError> {
@@ -914,9 +1108,19 @@ impl<'a> Workspace<'a> {
         let mut target_files: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
         self.collect_tree_blobs(&store, tree_hash, "", &mut target_files)?;
 
-        // Scan the working dir respecting ignores; any file not in this set
-        // is either ignored or absent — either way we won't delete it below.
-        let current_files = self.scan(ignore).unwrap_or_default();
+        let mut from_files: BTreeMap<String, B3Hash> = BTreeMap::new();
+        if let Some(from) = from
+            && from != B3Hash::ZERO
+        {
+            self.collect_tree_files(&store, from, "", &mut from_files)?;
+        }
+
+        // Non-ignored files plus everything `from` tracked; any other file
+        // is ignored or absent — either way we won't delete it below.
+        let current_files = self
+            .scan_tracked(ignore, &from_files)
+            .map(|(files, _)| files)
+            .unwrap_or_default();
         let current_set: BTreeSet<String> = current_files.into_iter().collect();
 
         // Write/update files
@@ -1159,7 +1363,7 @@ impl<'a> Workspace<'a> {
             self.collect_tree_files(&store, tree_hash, "", &mut known_files)?;
         }
 
-        let disk_files = self.scan(ignore)?;
+        let (disk_files, _) = self.scan_tracked(ignore, &known_files)?;
         let disk_set: BTreeSet<&str> = disk_files.iter().map(|s| s.as_str()).collect();
 
         let mut changes = Vec::new();
@@ -1176,7 +1380,7 @@ impl<'a> Workspace<'a> {
             }
 
             let full_path = self.work_dir.join(path);
-            let content = fs::read(&full_path).map_err(WorkspaceError::Io)?;
+            let content = read_working_bytes(&full_path).map_err(WorkspaceError::Io)?;
             let current_hash = store
                 .blob_hash(&content)
                 .map_err(WorkspaceError::FsMerkle)?;
@@ -1232,6 +1436,14 @@ impl<'a> Workspace<'a> {
                     if let Some(parent) = full_path.parent() {
                         fs::create_dir_all(parent).map_err(WorkspaceError::Io)?;
                     }
+                    // Never write through a link `materialize` just put here:
+                    // its target may be outside the working tree.
+                    if fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        fs::remove_file(&full_path).map_err(WorkspaceError::Io)?;
+                    }
+                    // ponytail: a shelved retarget of a tracked symlink comes
+                    // back as a regular file holding the target text; the
+                    // shelf format has no link kind yet.
                     fs::write(&full_path, &content).map_err(WorkspaceError::Io)?;
                 }
                 crate::shelf::WorkspaceChange::Deleted { path } => {
@@ -1271,6 +1483,7 @@ pub struct GatherResult {
 
 /// Manages the persistent allowlist of dotfiles the user has explicitly
 /// confirmed for staging. Stored in `.ivaldi/dotfile-allowlist`.
+#[derive(Clone)]
 pub struct DotfileAllowlist {
     allowed: BTreeSet<String>,
     path: PathBuf,
@@ -1971,7 +2184,7 @@ mod tests {
             .unwrap();
 
         let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
-        ws.materialize_with_ignore(tree, &PatternCache::new(&[]))
+        ws.materialize_with_ignore(None, tree, &PatternCache::new(&[]))
             .unwrap();
 
         // Executable bit set on the script.
@@ -2062,6 +2275,189 @@ mod tests {
         let status = ws2.status(Some(tree_hash), &ignore).unwrap();
         let file_status = status.iter().find(|f| f.path == "file.txt").unwrap();
         assert_eq!(file_status.state, FileState::Deleted);
+    }
+
+    /// Seal `files` (path → content) from a clean `.ivaldi` and return the
+    /// tree; dotfiles go through the confirmed path like `gather --allow-all`.
+    fn seal_files(ws: &mut Workspace<'_>, files: &[(&str, &str)]) -> B3Hash {
+        let root = ws.work_dir().to_path_buf();
+        for (path, content) in files {
+            fs::write(root.join(path), content).unwrap();
+        }
+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        ws.gather_confirmed(&paths).unwrap();
+        let tree = ws.build_seal_tree(None).unwrap();
+        ws.staging.clear();
+        tree
+    }
+
+    #[test]
+    fn tracked_dotfile_is_never_phantom_deleted() {
+        let (dir, cas) = setup_workspace();
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let ignore = PatternCache::new(&[]);
+        let tree = seal_files(
+            &mut ws,
+            &[(".gitattributes", "*.bin binary\n"), ("a.txt", "a")],
+        );
+
+        // Unchanged: clean, not "deleted".
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        assert!(
+            status.iter().all(|f| f.state == FileState::Unmodified),
+            "{status:?}"
+        );
+        assert!(ws.capture_changes(Some(tree), &ignore).unwrap().is_empty());
+
+        // Edited: modified, and the shelf captures the new bytes.
+        fs::write(dir.path().join(".gitattributes"), "edited").unwrap();
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        let attrs = status.iter().find(|f| f.path == ".gitattributes").unwrap();
+        assert_eq!(attrs.state, FileState::Modified);
+        let changes = ws.capture_changes(Some(tree), &ignore).unwrap();
+        assert!(matches!(
+            changes.as_slice(),
+            [crate::shelf::WorkspaceChange::Modified { path, hash }]
+                if path == ".gitattributes" && *hash == BlobNode::hash_content(b"edited")
+        ));
+
+        // Really gone: deleted.
+        fs::remove_file(dir.path().join(".gitattributes")).unwrap();
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        let attrs = status.iter().find(|f| f.path == ".gitattributes").unwrap();
+        assert_eq!(attrs.state, FileState::Deleted);
+    }
+
+    #[test]
+    fn gather_all_skips_tracked_security_blocked_file() {
+        let (dir, cas) = setup_workspace();
+        let store = FsStore::new(&cas);
+        let (example, _) = store.put_blob(b"KEY=\n").unwrap();
+        let mut parent = BTreeMap::new();
+        parent.insert(".env.example".to_string(), example);
+        let tree = store.build_tree_from_hash_map(&parent).unwrap();
+        fs::write(dir.path().join(".env.example"), "KEY=changed\n").unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let tracked = ws.list_tree_files(tree).unwrap();
+        let result = ws
+            .gather_all_with_progress(&PatternCache::new(&[]), &tracked, &mut |_| {})
+            .unwrap();
+        assert_eq!(result.gathered, vec!["a.txt"]);
+        let status = ws.status(Some(tree), &PatternCache::new(&[])).unwrap();
+        let env = status.iter().find(|f| f.path == ".env.example").unwrap();
+        assert_eq!(
+            env.state,
+            FileState::Modified,
+            "listed, never phantom-deleted"
+        );
+    }
+
+    #[test]
+    fn untracked_dotfiles_stay_gated() {
+        let (dir, cas) = setup_workspace();
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let tree = seal_files(&mut ws, &[(".gitattributes", "x")]);
+        fs::write(dir.path().join(".npmrc"), "secret").unwrap();
+        let tracked = ws.list_tree_files(tree).unwrap();
+        let (files, dotfiles) = ws.scan_tracked(&PatternCache::new(&[]), &tracked).unwrap();
+        assert_eq!(files, vec![".gitattributes"]);
+        assert_eq!(dotfiles, vec![".npmrc"]);
+    }
+
+    #[test]
+    fn materialize_from_removes_dotfile_only_the_old_tree_tracked() {
+        let (dir, cas) = setup_workspace();
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let without = seal_files(&mut ws, &[("a.txt", "a")]);
+        let with = seal_files(&mut ws, &[(".gitattributes", "x"), ("a.txt", "a")]);
+        fs::write(dir.path().join(".untracked-dot"), "keep").unwrap();
+
+        ws.materialize_from(Some(with), without).unwrap();
+        assert!(!dir.path().join(".gitattributes").exists());
+        assert!(
+            dir.path().join(".untracked-dot").exists(),
+            "untracked dotfiles survive"
+        );
+
+        ws.materialize_from(Some(without), with).unwrap();
+        assert_eq!(fs::read(dir.path().join(".gitattributes")).unwrap(), b"x");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_is_sealed_as_a_link_not_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, cas) = setup_workspace();
+        let mut ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let ignore = PatternCache::new(&[]);
+        fs::write(dir.path().join("a.txt"), "target bytes").unwrap();
+        symlink("a.txt", dir.path().join("link")).unwrap();
+        fs::write(dir.path().join("run.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(dir.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        ws.gather(&["a.txt", "link", "run.sh"], &empty_allowlist(&dir))
+            .unwrap();
+        let tree = ws.build_seal_tree(None).unwrap();
+        ws.staging.clear();
+
+        let mut blobs = BTreeMap::new();
+        ws.collect_tree_blobs(&FsStore::new(&cas), tree, "", &mut blobs)
+            .unwrap();
+        assert_eq!(
+            blobs["link"],
+            (BlobNode::hash_content(b"a.txt"), fsmerkle::MODE_SYMLINK)
+        );
+        assert_eq!(blobs["run.sh"].1, fsmerkle::MODE_EXEC);
+        assert_eq!(blobs["a.txt"].1, fsmerkle::MODE_FILE);
+        let status = ws.status(Some(tree), &ignore).unwrap();
+        assert!(
+            status.iter().all(|f| f.state == FileState::Unmodified),
+            "{status:?}"
+        );
+
+        fs::remove_file(dir.path().join("link")).unwrap();
+        ws.materialize(tree).unwrap();
+        let meta = fs::symlink_metadata(dir.path().join("link")).unwrap();
+        assert!(meta.file_type().is_symlink());
+    }
+
+    #[test]
+    fn seal_keeps_inherited_modes() {
+        let (dir, cas) = setup_workspace();
+        let ws_dir = dir.path().join(".ivaldi");
+        let store = FsStore::new(&cas);
+        let (script, _) = store.put_blob(b"#!/bin/sh\n").unwrap();
+        let (target, _) = store.put_blob(b"script.sh").unwrap();
+        let mut parent = BTreeMap::new();
+        parent.insert("bin/script.sh".to_string(), (script, fsmerkle::MODE_EXEC));
+        parent.insert("bin/alias".to_string(), (target, fsmerkle::MODE_SYMLINK));
+        let parent_tree = store.build_tree_from_entries(&parent).unwrap();
+
+        fs::write(dir.path().join("new.txt"), "n").unwrap();
+        let mut ws = Workspace::new(&cas, dir.path(), &ws_dir);
+        ws.gather(&["new.txt"], &empty_allowlist(&dir)).unwrap();
+        let tree = ws.build_seal_tree(Some(parent_tree)).unwrap();
+
+        let mut blobs = BTreeMap::new();
+        ws.collect_tree_blobs(&store, tree, "", &mut blobs).unwrap();
+        assert_eq!(blobs["bin/script.sh"].1, fsmerkle::MODE_EXEC);
+        assert_eq!(blobs["bin/alias"].1, fsmerkle::MODE_SYMLINK);
+    }
+
+    #[test]
+    fn staged_modes_survive_save_and_load() {
+        let (dir, _cas) = setup_workspace();
+        let ivaldi = dir.path().join(".ivaldi");
+        let h = B3Hash::digest(b"x");
+        let mut staging = StagingArea::new();
+        staging.stage_with_mode("bin/run", h, Some(fsmerkle::MODE_EXEC));
+        staging.stage("plain with space", h);
+        staging.save(&ivaldi).unwrap();
+        let loaded = StagingArea::load(&ivaldi);
+        assert_eq!(loaded.staged_mode("bin/run"), Some(fsmerkle::MODE_EXEC));
+        assert_eq!(loaded.staged_mode("plain with space"), None);
+        assert_eq!(loaded.staged_files().len(), 2);
     }
 
     #[test]

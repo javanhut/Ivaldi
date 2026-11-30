@@ -5,6 +5,10 @@ name: Release
 # (see VERSIONING.md): nothing here runs on a normal push — only on a tag.
 # Run it by hand with a tag name to build a release for a tag that already
 # exists (e.g. one uploaded before this workflow ran on tag push).
+#
+# All or nothing: every archive is built and uploaded as a workflow artifact
+# first, and a single final job checksums, signs and publishes them together.
+# A failed build leaves no release behind, never a partial one.
 on:
   push:
     tags: ['v*']
@@ -14,9 +18,11 @@ on:
         description: Existing tag to release (e.g. v0.1.3)
         required: true
 
+# Least privilege: every job that builds or tests the tagged tree only reads.
+# The publish job, which runs no project code, alone holds release write and
+# the Sigstore signing identity.
 permissions:
-  contents: write   # create the release and attach assets
-  id-token: write   # OIDC identity for keyless (Sigstore) signing
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,38 +30,15 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  # Run the full test suite on the tagged tree first; nothing is created or
-  # published unless it passes on every OS. Mirrors the test job in ci.yml.
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --all-features enables the test-only `failpoints` feature so the
-      # crash-consistency matrix (tests/crash_matrix.rs) runs on every OS.
-      - run: cargo test --locked --all-targets --all-features
-
-  # Create the release once, up front, so the parallel build jobs below all
-  # attach to the same release instead of racing to create it.
-  release:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG }}
-          generate_release_notes: true
+  # The full CI gate (fmt, clippy, tests on every OS, MSRV, deny) on the
+  # tagged tree; nothing is built for release unless all of it passes.
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
 
   build:
-    needs: release
+    needs: ci
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +70,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # Stripped by the release profile (`strip = true` in Cargo.toml).
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
@@ -96,9 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           dist="${BIN}-${{ env.TAG }}-${{ matrix.slug }}"
-          rel="target/${{ matrix.target }}/release"
-          strip "${rel}/${BIN}" || true
-          tar -czf "${dist}.tar.gz" -C "${rel}" "${BIN}"
+          tar -czf "${dist}.tar.gz" -C "target/${{ matrix.target }}/release" "${BIN}"
           echo "ASSET=${dist}.tar.gz" >> "$GITHUB_ENV"
 
       - name: Package (Windows)
@@ -110,30 +92,17 @@ jobs:
           Compress-Archive -Path $bin -DestinationPath "$dist.zip"
           "ASSET=$dist.zip" | Out-File -Encoding ascii -Append $env:GITHUB_ENV
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-
-      - name: Sign artifact (keyless)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cosign sign-blob --yes \
-            --bundle "${ASSET}.cosign.bundle" \
-            "${ASSET}"
-
-      - name: Attach to release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ env.TAG }}
-          files: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.cosign.bundle
+          name: ${{ matrix.slug }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
 
   # Source archives (.tar.gz and .zip) of the tagged tree, signed like the
   # binaries. GitHub's own "Source code" links are unsigned and not covered
   # by SHA256SUMS, so these are the ones to verify against.
   source:
-    needs: release
+    needs: ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,53 +116,45 @@ jobs:
           git archive --format=tar.gz --prefix="${dist}/" -o "${dist}.tar.gz" HEAD
           git archive --format=zip    --prefix="${dist}/" -o "${dist}.zip"    HEAD
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: |
+            ${{ env.BIN }}-${{ env.TAG }}-source.tar.gz
+            ${{ env.BIN }}-${{ env.TAG }}-source.zip
+          if-no-files-found: error
 
-      - name: Sign archives (keyless)
+  # Runs only once every archive exists. Checksums and signs all seven
+  # archives (five binaries, two source) plus SHA256SUMS, then creates the
+  # release with everything attached in one step. Actions here are pinned to
+  # commit SHAs: this job holds the signing identity.
+  publish:
+    needs: [build, source]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the release and attach assets
+      id-token: write   # OIDC identity for keyless (Sigstore) signing
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Checksum and sign (keyless)
+        working-directory: dist
         run: |
           set -euo pipefail
-          for f in "${BIN}-${TAG}-source".tar.gz "${BIN}-${TAG}-source".zip; do
+          test "$(ls *.tar.gz *.zip | wc -l)" -eq 7
+          sha256sum *.tar.gz *.zip | tee SHA256SUMS
+          for f in *.tar.gz *.zip SHA256SUMS; do
             cosign sign-blob --yes --bundle "${f}.cosign.bundle" "${f}"
           done
 
-      - name: Attach to release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.TAG }}
-          files: |
-            ${{ env.BIN }}-${{ env.TAG }}-source.tar.gz
-            ${{ env.BIN }}-${{ env.TAG }}-source.tar.gz.cosign.bundle
-            ${{ env.BIN }}-${{ env.TAG }}-source.zip
-            ${{ env.BIN }}-${{ env.TAG }}-source.zip.cosign.bundle
-
-  # Once every archive is attached, produce a single signed checksums file
-  # covering all seven artifacts (five binaries, two source archives).
-  checksums:
-    needs: [build, source]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download release archives
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release download "${{ env.TAG }}" \
-            --repo "${{ github.repository }}" \
-            --pattern '*.tar.gz' --pattern '*.zip'
-
-      - name: Generate SHA256SUMS
-        run: sha256sum *.tar.gz *.zip | tee SHA256SUMS
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-
-      - name: Sign checksums (keyless)
-        run: cosign sign-blob --yes --bundle SHA256SUMS.cosign.bundle SHA256SUMS
-
-      - name: Attach to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG }}
-          files: |
-            SHA256SUMS
-            SHA256SUMS.cosign.bundle
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

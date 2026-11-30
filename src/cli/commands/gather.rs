@@ -90,7 +90,7 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
         // be hashed; the same listing also drives deletion detection below.
         let scan_spinner = (!quiet).then(|| crate::progress::spinner("Scanning workspace..."));
         let (files, dotfiles) = ws
-            .scan_with_dotfiles(&ignore_cache)
+            .scan_tracked(&ignore_cache, &parent_tree_files)
             .map_err(|e| e.to_string())?;
         let on_disk: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
         if let Some(sp) = scan_spinner {
@@ -132,11 +132,18 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
             eprintln!("  Use 'ivaldi gather <file>' to stage specific dotfiles");
         }
     } else {
+        // A tracked dotfile was confirmed when it was first sealed, here or
+        // on whichever peer sealed it: don't ask again. Only for this run —
+        // the saved allowlist records what the user confirmed, nothing more.
+        let mut gate = allowlist.clone();
+        for path in parent_tree_files.keys() {
+            gate.allow(path);
+        }
         let refs: Vec<&str> = args.files.iter().map(|s| s.as_str()).collect();
         let bar = (!quiet && refs.len() > 1)
             .then(|| crate::progress::file_bar(refs.len() as u64, "Gathering"));
         let result = ws
-            .gather_with_progress(&refs, &allowlist, &mut |_path| {
+            .gather_with_progress(&refs, &gate, &mut |_path| {
                 if let Some(b) = &bar {
                     b.inc(1);
                 }

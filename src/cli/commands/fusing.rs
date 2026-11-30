@@ -593,7 +593,7 @@ fn continue_merge(
         .map_err(|e| e.to_string())?;
 
     let ws = Workspace::new(&cas, &ctx.work_dir, &ctx.ivaldi_dir);
-    ws.materialize(merged_tree)
+    ws.materialize_from(Some(target_leaf.tree_root), merged_tree)
         .map_err(|e| format!("merge committed but failed to materialize: {}", e))?;
 
     repo.clear_merge_state().map_err(|e| e.to_string())?;

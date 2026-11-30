@@ -81,7 +81,10 @@ fn assert_clean(dir: &Path) {
 fn format3_repo_lifecycle_with_large_file() {
     let dir = setup_repo();
     let format = std::fs::read_to_string(dir.path().join(".ivaldi/FORMAT")).unwrap();
-    assert!(format.contains("format = 3"), "FORMAT was:\n{format}");
+    assert!(
+        format.contains(&format!("format = {}", ivaldi::forge::CURRENT_FORMAT)),
+        "FORMAT was:\n{format}"
+    );
 
     let v1 = large_content(1);
     std::fs::write(dir.path().join("big.bin"), &v1).unwrap();
@@ -153,7 +156,10 @@ fn migrated_repo_keeps_whole_blobs_until_content_changes() {
 
     ivaldi_ok(dir.path(), &["migrate"]);
     let format = std::fs::read_to_string(dir.path().join(".ivaldi/FORMAT")).unwrap();
-    assert!(format.contains("format = 3"), "FORMAT was:\n{format}");
+    assert!(
+        format.contains(&format!("format = {}", ivaldi::forge::CURRENT_FORMAT)),
+        "FORMAT was:\n{format}"
+    );
     {
         let repo = Repo::open(dir.path()).unwrap();
         assert!(repo.cas.chunked_files());

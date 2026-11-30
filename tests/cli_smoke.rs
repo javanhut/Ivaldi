@@ -954,3 +954,70 @@ fn oops_lets_a_collision_be_answered_again() {
     assert!(read(path, "a.txt").contains("FEATURE 2"));
     assert!(read(path, "a.txt").contains("MAIN ONLY"));
 }
+
+/// A sealed dotfile is an ordinary tracked file: clean after the seal,
+/// modified when edited, never staged as a deletion by `gather .`, and an
+/// uncommitted edit survives a round trip through another timeline that
+/// tracks a different version of it.
+#[test]
+fn tracked_dotfile_is_tracked_across_status_gather_and_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    forge_with_identity(path);
+    std::fs::write(path.join(".gitattributes"), "v1\n").unwrap();
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    ivaldi_ok(path, &["gather", "--allow-all", "a.txt", ".gitattributes"]);
+    ivaldi_ok(path, &["seal", "init"]);
+    assert!(stdout(&ivaldi_ok(path, &["status"])).contains("clean"));
+
+    ivaldi_ok(path, &["timeline", "create", "feat"]);
+    std::fs::write(path.join(".gitattributes"), "feat\n").unwrap();
+    ivaldi_ok(path, &["gather", ".gitattributes"]);
+    ivaldi_ok(path, &["seal", "feat attrs"]);
+    ivaldi_ok(path, &["timeline", "switch", "main"]);
+    assert_eq!(read(path, ".gitattributes"), "v1\n");
+
+    std::fs::write(path.join(".gitattributes"), "uncommitted\n").unwrap();
+    assert!(stdout(&ivaldi_ok(path, &["status"])).contains("modified"));
+    ivaldi_ok(path, &["timeline", "switch", "feat"]);
+    assert_eq!(read(path, ".gitattributes"), "feat\n");
+    ivaldi_ok(path, &["timeline", "switch", "main"]);
+    assert_eq!(read(path, ".gitattributes"), "uncommitted\n");
+
+    // An unrelated `gather .` must not stage the dotfile's removal.
+    std::fs::write(path.join("a.txt"), "b\n").unwrap();
+    let gathered = stdout(&ivaldi_ok(path, &["gather", "."]));
+    assert!(!gathered.contains("removed"), "{gathered}");
+}
+
+/// The dotfile gate still holds: `gather .` never stages an untracked
+/// dotfile, and re-gathering a tracked one never writes it into the saved
+/// allowlist (only an explicit confirmation does).
+#[test]
+fn dotfile_gate_rejects_untracked_and_allowlist_records_only_confirmations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    forge_with_identity(path);
+    std::fs::write(path.join(".gitattributes"), "v1\n").unwrap();
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    ivaldi_ok(path, &["gather", "--allow-all", "a.txt", ".gitattributes"]);
+    ivaldi_ok(path, &["seal", "init"]);
+    // As on a peer clone: tracked, but never confirmed here.
+    std::fs::remove_file(path.join(".ivaldi/dotfile-allowlist")).unwrap();
+
+    std::fs::write(path.join(".npmrc"), "token\n").unwrap();
+    let gathered = ivaldi_ok(path, &["gather", "."]);
+    assert!(String::from_utf8_lossy(&gathered.stderr).contains(".npmrc"));
+    assert!(!stdout(&gathered).contains(".npmrc"));
+
+    // Explicit gather: the tracked dotfile needs no prompt; the untracked one
+    // is declined (stdin closed reads as "no").
+    std::fs::write(path.join(".gitattributes"), "v2\n").unwrap();
+    let gathered = stdout(&ivaldi_ok(path, &["gather", ".gitattributes", ".npmrc"]));
+    assert!(gathered.contains("modified: .gitattributes"), "{gathered}");
+    assert!(!gathered.contains(".npmrc"), "{gathered}");
+    let allowlist =
+        std::fs::read_to_string(path.join(".ivaldi/dotfile-allowlist")).unwrap_or_default();
+    assert!(!allowlist.contains(".gitattributes"), "{allowlist}");
+    assert!(!allowlist.contains(".npmrc"), "{allowlist}");
+}

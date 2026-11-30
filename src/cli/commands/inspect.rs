@@ -437,7 +437,7 @@ pub(super) fn cmd_log(args: LogArgs) -> Result<(), String> {
                 );
                 println!("Timeline: {}", color::timeline(&entry.timeline));
                 println!("Author: {}", color::author(&entry.author));
-                println!("Date: {}", entry.time_unix);
+                println!("Date: {}", format_unix_utc(entry.time_unix));
                 println!();
                 println!("    {}", entry.message);
                 println!();

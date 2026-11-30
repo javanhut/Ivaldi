@@ -81,15 +81,28 @@ pub(crate) fn do_timeline_switch(
     // against an intact shelf. The caller removes it only after the journal
     // is cleared; a leftover shelf is harmless — the next switch away from
     // `dest` rewrites or removes it.
-    let finish = |dest: &str| -> Result<Vec<String>, String> {
+    //
+    // `other` is the timeline the working tree is leaving (or, on rollback,
+    // half-entered): files only its tree tracks are removed too.
+    let finish = |dest: &str, other: &str| -> Result<Vec<String>, String> {
+        let head_tree = |name: &str| -> Result<Option<crate::hash::B3Hash>, String> {
+            Ok(
+                match repo.get_timeline_head(name).map_err(|e| e.to_string())? {
+                    Some(idx) => repo
+                        .get_leaf(idx)
+                        .map_err(|e| e.to_string())?
+                        .map(|leaf| leaf.tree_root),
+                    None => None,
+                },
+            )
+        };
+        let from_tree = head_tree(other)?;
         repo.switch_timeline(dest).map_err(|e| e.to_string())?;
 
-        if let Some(idx) = repo.get_timeline_head(dest).map_err(|e| e.to_string())?
-            && let Some(leaf) = repo.get_leaf(idx).map_err(|e| e.to_string())?
-        {
+        if let Some(dest_tree) = head_tree(dest)? {
             let ws_mat = Workspace::new(&cas, work_dir, ivaldi_dir);
             ws_mat
-                .materialize_with_ignore(leaf.tree_root, &ignore_cache)
+                .materialize_with_ignore(from_tree, dest_tree, &ignore_cache)
                 .map_err(|e| format!("failed to materialize timeline: {}", e))?;
         }
         crate::failpoint::fail_point("switch.after_materialize");
@@ -137,7 +150,8 @@ pub(crate) fn do_timeline_switch(
                 println!("Rolling back interrupted switch '{}' → '{}'", j.from, j.to);
             }
         }
-        let restored_summary = finish(target)?;
+        let other = if target == j.to { &j.from } else { &j.to };
+        let restored_summary = finish(target, other)?;
         crate::failpoint::fail_point("switch.before_journal_clear");
         switch_journal::clear(ivaldi_dir).map_err(|e| e.to_string())?;
         crate::failpoint::fail_point("switch.before_shelf_remove");
@@ -247,7 +261,7 @@ pub(crate) fn do_timeline_switch(
     .map_err(|e| e.to_string())?;
     crate::failpoint::fail_point("switch.after_journal");
 
-    let restored_summary = finish(target)?;
+    let restored_summary = finish(target, &current)?;
     crate::failpoint::fail_point("switch.before_journal_clear");
     switch_journal::clear(ivaldi_dir).map_err(|e| e.to_string())?;
     crate::failpoint::fail_point("switch.before_shelf_remove");

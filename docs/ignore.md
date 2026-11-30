@@ -42,6 +42,16 @@ surprises users coming from git:
 - Adding `.*` to `.ivaldiignore` is unnecessary — the dotfile gate already
   covers hidden files; the ignore file is for non-hidden paths like
   `build/` or `*.log` (managed with `ivaldi exclude <pattern>`).
+- **Ignore rules and the dotfile gate only apply to untracked paths.** Once
+  a dotfile (or anything else) is sealed, `status`, `gather .` and timeline
+  switches treat it like any tracked file: edits show as modified, and it is
+  reported deleted only when it is really gone from disk.
+- **Symlinks are stored as links** (their target text), never followed, when
+  gathered explicitly (`ivaldi gather link`). `gather .` still skips untracked
+  symlinks; once tracked, a symlink is reported and re-gathered like any
+  other tracked file.
+- **`.gitignore` is read too.** Its patterns apply alongside `.ivaldiignore`;
+  `!` re-include lines are skipped, and a leading `/` matches at any depth.
 
 ## Temporary Exclusion: `ivaldi skip`
 

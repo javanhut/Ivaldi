@@ -262,6 +262,22 @@ fn assert_commit_identities(repo: &Repo, expect_per_leaf: usize) {
 /// introduced the dotfiles), seal one change there and fuse `main` back in.
 fn imported_repo_with_fused_feature(dir: &Path, work: &Path) -> (Repo, u64, u64) {
     crate::forge::forge(dir).unwrap();
+    fused_feature_on_forged(dir, work)
+}
+
+/// The same history imported into a format-3 repository, whose legacy import
+/// policy drops dotfiles: the imported commits cannot be reproduced.
+fn legacy_imported_repo_with_fused_feature(dir: &Path, work: &Path) -> (Repo, u64, u64) {
+    crate::forge::forge(dir).unwrap();
+    std::fs::write(
+        dir.join(".ivaldi/FORMAT"),
+        "format = 3\nmin_ivaldi = 0.1.2\nfeatures =\n",
+    )
+    .unwrap();
+    fused_feature_on_forged(dir, work)
+}
+
+fn fused_feature_on_forged(dir: &Path, work: &Path) -> (Repo, u64, u64) {
     let mut repo = Repo::open(dir).unwrap();
     import_fetch_result(&mut repo, &fetch_all(work, "main")).unwrap();
 
@@ -417,7 +433,7 @@ fn upload_to_an_empty_portal_refuses_history_it_cannot_reproduce() {
     );
     let local = tmp.path().join("local");
     std::fs::create_dir_all(&local).unwrap();
-    let (repo, _seal, _fuse) = imported_repo_with_fused_feature(&local, &work);
+    let (repo, _seal, _fuse) = legacy_imported_repo_with_fused_feature(&local, &work);
 
     let err = upload(&repo, "feature", &empty).unwrap_err();
     assert!(
@@ -464,4 +480,39 @@ fn upload_to_an_empty_portal_mirrors_an_exact_history_unchanged() {
         assert!(history.contains(original), "{original} was re-minted");
     }
     assert_commit_identities(&repo, 1);
+}
+
+/// Format 4 imports exactly, so the history that format 3 had to refuse
+/// (dotfiles dropped on import) now uploads to a new portal unchanged,
+/// dotfiles included.
+#[test]
+fn format_4_upload_to_an_empty_portal_keeps_imported_dotfiles() {
+    if !have_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, _bare, _) = git_fixture(tmp.path());
+    let empty = tmp.path().join("empty.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", empty.to_str().unwrap()],
+    );
+    let local = tmp.path().join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    let (repo, _seal, _fuse) = imported_repo_with_fused_feature(&local, &work);
+
+    upload(&repo, "feature", &empty).unwrap();
+    let files = git(&empty, &["ls-tree", "-r", "--name-only", "feature"]);
+    for dotfile in [
+        ".gitignore",
+        ".gitattributes",
+        ".dockerignore",
+        "root/.zshrc",
+    ] {
+        assert!(
+            files.lines().any(|f| f == dotfile),
+            "{dotfile} missing: {files}"
+        );
+    }
+    assert!(!files.contains(".ivaldiignore"), "{files}");
 }

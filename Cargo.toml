@@ -48,5 +48,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
 ] }
 
+[profile.release]
+# Release archives ship stripped binaries on every target.
+strip = true
+
 [dev-dependencies]
 tempfile = "3"

@@ -493,3 +493,84 @@ fn identical_content_imported_at_different_indices_stays_distinct() {
     }
     verify_full_ok(shifted.path());
 }
+
+/// Names in the root tree of the seal imported for `git_sha`.
+fn imported_root_names(repo: &Repo, dir: &Path, git_sha: &str) -> Vec<String> {
+    let idx = (0..repo.commit_count())
+        .find(|&i| {
+            repo.get_leaf(i)
+                .unwrap()
+                .unwrap()
+                .meta
+                .get("git.sha1")
+                .map(String::as_str)
+                == Some(git_sha)
+        })
+        .expect("commit imported");
+    let leaf = repo.get_leaf(idx).unwrap().unwrap();
+    let cas = ivaldi::cas::FileCas::new(dir.join(".ivaldi/objects")).unwrap();
+    let store = ivaldi::fsmerkle::FsStore::new(&cas);
+    let mut names: Vec<String> = store
+        .load_tree(leaf.tree_root)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    names
+}
+
+fn dotfile_commit() -> (HashMap<String, GitObject>, String) {
+    let mut objects = HashMap::new();
+    let attrs = add_blob(&mut objects, b"*.bin binary\n");
+    let ignore = add_blob(&mut objects, b"target/\n");
+    let body = add_blob(&mut objects, b"body");
+    let tree = add_tree(
+        &mut objects,
+        &[
+            (".gitattributes", &attrs),
+            (".gitignore", &ignore),
+            ("a.txt", &body),
+        ],
+    );
+    let commit = add_commit(&mut objects, &tree, &[], "dotfiles");
+    (objects, commit)
+}
+
+/// Format 4: every entry keeps its own name, so a seal minted on top of the
+/// import (and uploaded) still carries the team's dotfiles.
+#[test]
+fn format_4_import_keeps_dotfiles_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    ivaldi::forge::forge(dir.path()).unwrap();
+    let (objects, commit) = dotfile_commit();
+    let mut repo = Repo::open(dir.path()).unwrap();
+    import_fetch_result(&mut repo, &fetch_result("main", &commit, objects)).unwrap();
+    assert_eq!(
+        imported_root_names(&repo, dir.path(), &commit),
+        [".gitattributes", ".gitignore", "a.txt"]
+    );
+    drop(repo);
+    verify_full_ok(dir.path());
+}
+
+/// Format 3 keeps the legacy policy, so every seal one repository imports
+/// follows the same rule.
+#[test]
+fn format_3_import_keeps_legacy_dotfile_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    ivaldi::forge::forge(dir.path()).unwrap();
+    std::fs::write(
+        dir.path().join(".ivaldi/FORMAT"),
+        "format = 3\nmin_ivaldi = 0.1.2\nfeatures =\n",
+    )
+    .unwrap();
+    let (objects, commit) = dotfile_commit();
+    let mut repo = Repo::open(dir.path()).unwrap();
+    import_fetch_result(&mut repo, &fetch_result("main", &commit, objects)).unwrap();
+    assert_eq!(
+        imported_root_names(&repo, dir.path(), &commit),
+        [".ivaldiignore", "a.txt"]
+    );
+}

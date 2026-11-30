@@ -24,7 +24,7 @@ Integrated into repository storage behind the format-3 gate:
   (`collect_objects_from_tree` → `FsStore::blob_objects`), `verify --full`
   walks and validates each chunked file, and `rescue` reassembles chunked files
   from raw objects.
-- Format gate: new repositories are stamped format 3 (`forge.rs`,
+- Format gate: repositories at format 3 or later chunk (`forge.rs`,
   `CHUNKED_FILES_FORMAT`). `ivaldi migrate` upgrades format-2 repositories.
   Older binaries refuse format-3 repositories with a clear error.
 

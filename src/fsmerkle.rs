@@ -418,10 +418,24 @@ impl<'a> FsStore<'a> {
     ///
     /// Unlike `build_tree_from_map`, this does NOT store blobs — it assumes they
     /// are already present in the CAS. Used by auto-fuse to construct merged trees
-    /// without re-reading file content.
+    /// without re-reading file content. Every blob gets `MODE_FILE`; use
+    /// [`Self::build_tree_from_entries`] to keep exec bits and symlinks.
     pub fn build_tree_from_hash_map(
         &self,
         files: &BTreeMap<String, B3Hash>,
+    ) -> Result<B3Hash, FsMerkleError> {
+        let entries = files
+            .iter()
+            .map(|(path, hash)| (path.clone(), (*hash, MODE_FILE)))
+            .collect();
+        self.build_tree_from_entries(&entries)
+    }
+
+    /// Build a filesystem tree from `path → (blob hash, mode)`, blobs already
+    /// in the CAS.
+    pub fn build_tree_from_entries(
+        &self,
+        files: &BTreeMap<String, (B3Hash, u32)>,
     ) -> Result<B3Hash, FsMerkleError> {
         if files.is_empty() {
             return self.put_tree(Vec::new());
@@ -431,13 +445,13 @@ impl<'a> FsStore<'a> {
 
     fn build_hash_recursive(
         &self,
-        files: &BTreeMap<String, B3Hash>,
+        files: &BTreeMap<String, (B3Hash, u32)>,
         prefix: &str,
     ) -> Result<B3Hash, FsMerkleError> {
         let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
-        let mut subdirs: BTreeMap<String, BTreeMap<String, B3Hash>> = BTreeMap::new();
+        let mut subdirs: BTreeMap<String, BTreeMap<String, (B3Hash, u32)>> = BTreeMap::new();
 
-        for (path, hash) in files {
+        for (path, &(hash, mode)) in files {
             let rel_path = if prefix.is_empty() {
                 path.clone()
             } else if let Some(stripped) = path.strip_prefix(&format!("{}/", prefix)) {
@@ -451,15 +465,15 @@ impl<'a> FsStore<'a> {
                 subdirs
                     .entry(dir_name.to_string())
                     .or_default()
-                    .insert(path.clone(), *hash);
+                    .insert(path.clone(), (hash, mode));
             } else {
                 entries.insert(
                     rel_path.clone(),
                     Entry {
                         name: rel_path,
-                        mode: MODE_FILE,
+                        mode,
                         kind: NodeKind::Blob,
-                        hash: *hash,
+                        hash,
                     },
                 );
             }

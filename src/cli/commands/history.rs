@@ -69,8 +69,12 @@ pub(super) fn cmd_rewind(args: RewindArgs, quiet: bool) -> Result<(), String> {
     }
     crate::failpoint::fail_point("rewind.after_staging_clear");
     if args.discard {
+        let from = repo
+            .get_leaf(head_idx)
+            .map_err(|e| e.to_string())?
+            .map(|l| l.tree_root);
         let ws = Workspace::new(&cas, &ctx.work_dir, &ctx.ivaldi_dir);
-        ws.materialize(target_leaf.tree_root)
+        ws.materialize_from(from, target_leaf.tree_root)
             .map_err(|e| e.to_string())?;
     }
 
@@ -374,9 +378,17 @@ pub(super) fn finish_pick(
             // Reflect the new head in the working directory.
             let repo = open_repo()?;
             if let Some(leaf) = repo.get_leaf(result.index).map_err(|e| e.to_string())? {
+                // The new seal sits on the old head; its tree is what's on disk.
+                let from = if leaf.has_parent() {
+                    repo.get_leaf(leaf.prev_idx)
+                        .map_err(|e| e.to_string())?
+                        .map(|l| l.tree_root)
+                } else {
+                    None
+                };
                 let ws = Workspace::new(cas, &ctx.work_dir, &ctx.ivaldi_dir);
                 let ignore_cache = ignore::load_pattern_cache(&ctx.work_dir);
-                ws.materialize_with_ignore(leaf.tree_root, &ignore_cache)
+                ws.materialize_with_ignore(from, leaf.tree_root, &ignore_cache)
                     .map_err(|e| e.to_string())?;
             }
             if !quiet {

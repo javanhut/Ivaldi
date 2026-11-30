@@ -1929,6 +1929,11 @@ pub fn import_fetch_result(
         .map_err(|e| GitRemoteError::Io(e.to_string()))?;
     let store = FsStore::new(&cas);
     let mut mapping = HashMapping::new(&repo.ivaldi_dir);
+    // Every import into one repository follows the policy its format fixes.
+    let verbatim = crate::forge::read_format(&repo.ivaldi_dir)
+        .map_err(|e| GitRemoteError::Io(e.to_string()))?
+        .version
+        >= crate::forge::VERBATIM_IMPORT_FORMAT;
 
     let mut tree_cache: HashMap<String, B3Hash> = HashMap::new();
     let mut leaf_idx_by_sha: HashMap<String, u64> = HashMap::new();
@@ -1964,6 +1969,7 @@ pub fn import_fetch_result(
         mapping: &mapping,
         leaf_idx_by_hash: &leaf_idx_by_hash,
         cas: &cas,
+        verbatim,
     };
 
     let mut commit_order = Vec::new();
@@ -2053,6 +2059,7 @@ pub fn import_fetch_result(
         &mut mapping,
         &mut tree_cache,
         &mut submodules_skipped,
+        verbatim,
     )?;
 
     // Leaves built but not yet landed. Drained by `land_commit_batch` every
@@ -2272,6 +2279,8 @@ struct LocalObjects<'a> {
     mapping: &'a crate::remote::HashMapping,
     leaf_idx_by_hash: &'a HashMap<B3Hash, u64>,
     cas: &'a dyn crate::cas::Cas,
+    /// The repository's import policy (`imported_entry_name`).
+    verbatim: bool,
 }
 
 impl LocalObjects<'_> {
@@ -2516,21 +2525,24 @@ fn collect_commit_order(
 
 /// The name a git tree entry is imported under, or `None` if it is dropped.
 ///
-/// Dotfile policy, applied at import time:
+/// From `forge::VERBATIM_IMPORT_FORMAT` (`verbatim`), every entry keeps its
+/// own name: a tracked dotfile is an ordinary tracked file in the workspace
+/// (`Workspace::scan_tracked`), and `.gitignore` is read as an ignore file.
+///
+/// Older repositories keep the legacy policy so all their imports agree:
 /// - `.gitignore` is renamed to `.ivaldiignore` (same blob, new name).
 /// - `.ivaldiignore` passes through unchanged.
-/// - Every other dotfile is dropped — ivaldi auto-ignores dotfiles in the
-///   workspace, and importing them would just create phantom "deleted"
-///   entries in status/auto-shelf. Dot-directories are kept.
+/// - Every other dotfile is dropped. Dot-directories are kept.
 ///
-/// The policy is lossy: a seal imported from a commit that had dotfiles can
-/// never be translated back into that commit. That is safe only because
-/// upload never re-translates such a seal — it keeps the authenticated
-/// `git.sha1` the seal was imported from (see `git_export::export_roots`).
-/// Translating it again would mint a parallel copy of the history. What the
-/// policy still costs is that a new seal's tree, minted fresh, omits the
-/// dotfiles of every directory it touches.
-fn imported_entry_name(entry: &TreeEntry) -> Option<String> {
+/// The legacy policy is lossy: a seal imported from a commit that had
+/// dotfiles can never be translated back into that commit. Upload never
+/// re-translates such a seal — it keeps the authenticated `git.sha1` the seal
+/// was imported from (see `git_export::export_roots`) — but a new seal's tree,
+/// minted fresh, omits the dotfiles of every directory it touches.
+fn imported_entry_name(entry: &TreeEntry, verbatim: bool) -> Option<String> {
+    if verbatim {
+        return Some(entry.name.clone());
+    }
     match entry.name.as_str() {
         ".ivaldiignore" => Some(entry.name.clone()),
         ".gitignore" => Some(".ivaldiignore".to_string()),
@@ -2558,6 +2570,7 @@ fn is_tree_mode(mode: &str) -> bool {
 /// synchronous disk round-trip, so importing them one at a time on a single
 /// thread left a large history import waiting on the disk while every other
 /// core sat idle.
+#[allow(clippy::too_many_arguments)]
 fn import_trees(
     roots: &[String],
     objects: &HashMap<String, GitObject>,
@@ -2566,6 +2579,7 @@ fn import_trees(
     mapping: &mut crate::remote::HashMapping,
     tree_cache: &mut HashMap<String, B3Hash>,
     submodules_skipped: &mut std::collections::BTreeSet<String>,
+    verbatim: bool,
 ) -> Result<(), GitRemoteError> {
     let mut heights: HashMap<String, usize> = HashMap::new();
     let mut levels: Vec<Vec<PlannedTree>> = Vec::new();
@@ -2590,7 +2604,8 @@ fn import_trees(
             .into_par_iter()
             .map(|tree| {
                 let mut skipped = Vec::new();
-                let entries = translate_tree(&tree, known_trees, known_blobs, &mut skipped)?;
+                let entries =
+                    translate_tree(&tree, known_trees, known_blobs, &mut skipped, verbatim)?;
                 let hash = store
                     .put_tree(entries)
                     .map_err(|e| GitRemoteError::Io(e.to_string()))?;
@@ -2679,12 +2694,14 @@ impl TreePlan<'_> {
 
 /// Translate one git tree into Ivaldi entries. Every child tree and blob must
 /// already be imported; submodule paths that had to be dropped are appended
-/// to `submodules_skipped`.
+/// to `submodules_skipped`. `verbatim` is the repository's import policy
+/// (`imported_entry_name`).
 fn translate_tree(
     tree: &PlannedTree,
     tree_cache: &HashMap<String, B3Hash>,
     mapping: &crate::remote::HashMapping,
     submodules_skipped: &mut Vec<String>,
+    verbatim: bool,
 ) -> Result<Vec<crate::fsmerkle::Entry>, GitRemoteError> {
     use crate::fsmerkle::{Entry, MODE_DIR, MODE_EXEC, MODE_FILE, MODE_SYMLINK, NodeKind};
 
@@ -2696,7 +2713,7 @@ fn translate_tree(
     let mut rename_present: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for entry in &tree.entries {
-        let mapped_name = imported_entry_name(entry);
+        let mapped_name = imported_entry_name(entry, verbatim);
 
         let Some(out_name) = mapped_name else {
             continue;
@@ -2724,7 +2741,7 @@ fn translate_tree(
                         entry.sha
                     ))
                 })?;
-                let was_renamed = entry.name == ".gitignore";
+                let was_renamed = out_name != entry.name;
                 if was_renamed {
                     rename_present.insert(out_name.clone());
                     if seen_names.contains(&out_name) {
@@ -2859,7 +2876,7 @@ fn walk_tree_for_blobs(
     for entry in parse_tree(&object.data)? {
         // Entries the import drops are never looked at again, so their
         // blobs are neither required nor stored.
-        if imported_entry_name(&entry).is_none() {
+        if imported_entry_name(&entry, local.verbatim).is_none() {
             continue;
         }
         match entry.mode.as_str() {
@@ -3345,6 +3362,7 @@ mod tests {
                 mapping: &self.mapping,
                 leaf_idx_by_hash: &self.leaves,
                 cas: &self.cas,
+                verbatim: true,
             }
         }
     }

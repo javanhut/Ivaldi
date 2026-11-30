@@ -114,7 +114,14 @@ pub fn forge(work_dir: &Path) -> Result<ForgeResult, ForgeError> {
 /// - 3: files larger than `filechunk::CHUNKED_FILE_THRESHOLD` are stored as
 ///   chunk trees (see docs/filechunk.md). Format-2 repositories keep writing
 ///   whole blobs; every format reads both.
-pub const CURRENT_FORMAT: u32 = 3;
+/// - 4: Git import keeps every entry under its own name — dotfiles included,
+///   `.gitignore` no longer renamed to `.ivaldiignore` — so a seal imported
+///   from a Git commit holds the whole commit. Format-3 repositories keep the
+///   old lossy policy, so every seal one repository imports follows the same
+///   rule. No encoding changed; the bump exists so a binary that only knows
+///   the old policy refuses a format-4 repository instead of importing into
+///   it with the wrong one.
+pub const CURRENT_FORMAT: u32 = 4;
 
 /// First repository format whose directories may use the HAMT encoding.
 pub const HAMT_DIRS_FORMAT: u32 = 2;
@@ -122,10 +129,13 @@ pub const HAMT_DIRS_FORMAT: u32 = 2;
 /// First repository format whose large files are stored chunked.
 pub const CHUNKED_FILES_FORMAT: u32 = 3;
 
+/// First repository format whose Git imports keep dotfiles verbatim.
+pub const VERBATIM_IMPORT_FORMAT: u32 = 4;
+
 /// Oldest Ivaldi version that understands `CURRENT_FORMAT`. Written into
 /// `.ivaldi/FORMAT` purely so the "too new" error can name a version to
 /// install; the actual gate is the format number.
-const MIN_IVALDI: &str = "0.1.2";
+const MIN_IVALDI: &str = "0.2.0";
 
 /// Parsed `.ivaldi/FORMAT`. A missing file means format 0 (repositories
 /// created before FORMAT existed) and is always openable.

@@ -179,7 +179,7 @@ pub fn seal(repo: &mut Repo, plan: &FusePlan) -> Result<CommitResult, FuseOpErro
     // Without this the seal exists but the working tree still shows
     // pre-merge content — which reads as uncommitted edits undoing the fuse.
     Workspace::new(&repo.cas, &repo.work_dir, &repo.ivaldi_dir)
-        .materialize(merged_tree)
+        .materialize_from(Some(plan.target_tree), merged_tree)
         .map_err(|e| FuseOpError::Other(format!("merge sealed but failed to materialize: {e}")))?;
 
     // A re-attempt that succeeds settles a merge an earlier one left open.
@@ -342,7 +342,14 @@ pub fn finish_interrupted(
     if let Some(idx) = head
         && let Some(leaf) = repo.get_leaf(idx)?
     {
-        Workspace::new(&repo.cas, &repo.work_dir, &repo.ivaldi_dir).materialize(leaf.tree_root)?;
+        // The crash left the tree somewhere between the carried head and
+        // the fuse; files only the carried head tracked go too.
+        let from = match carry.head {
+            Some(idx) => repo.get_leaf(idx)?.map(|l| l.tree_root),
+            None => None,
+        };
+        Workspace::new(&repo.cas, &repo.work_dir, &repo.ivaldi_dir)
+            .materialize_from(from, leaf.tree_root)?;
     }
     let report = reapply(repo, "the interrupted fuse", resolver)?
         .expect("carry file was just loaded, so there is something to re-apply");

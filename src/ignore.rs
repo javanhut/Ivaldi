@@ -41,6 +41,15 @@ impl PatternCache {
         };
 
         for &pattern in patterns {
+            // ponytail: a leading `/` anchors a pattern to the root in git;
+            // here it is dropped and the pattern matches at any depth (the
+            // matcher has no anchored kind). Over-ignoring a nested
+            // namesake beats never matching, and tracked files are never
+            // hidden by ignore rules anyway (`Workspace::scan_tracked`).
+            let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+            if pattern.is_empty() {
+                continue;
+            }
             if pattern.ends_with('/') {
                 cache
                     .dir_patterns
@@ -178,8 +187,12 @@ impl PatternCache {
 
 /// Load patterns from a `.ivaldiignore` file.
 pub fn load_patterns(work_dir: &Path) -> Vec<String> {
-    let ignore_file = work_dir.join(".ivaldiignore");
-    let content = match fs::read_to_string(&ignore_file) {
+    read_patterns(&work_dir.join(".ivaldiignore"))
+}
+
+/// Non-comment, non-blank lines of an ignore file; empty when it is absent.
+fn read_patterns(ignore_file: &Path) -> Vec<String> {
+    let content = match fs::read_to_string(ignore_file) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
@@ -192,11 +205,21 @@ pub fn load_patterns(work_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Load a complete pattern cache: default patterns + .ivaldiignore + security patterns.
+/// Load a complete pattern cache: default patterns + .ivaldiignore +
+/// .gitignore + security patterns.
+///
+/// `.gitignore` is honored because repositories imported at format 4 keep it
+/// under its own name (see `git_remote::imported_entry_name`). Its `!`
+/// re-include lines are skipped: the matcher has no negation, and a
+/// re-included file that is tracked stays visible regardless.
 pub fn load_pattern_cache(work_dir: &Path) -> PatternCache {
-    let user_patterns = load_patterns(work_dir);
     let mut all: Vec<String> = DEFAULT_PATTERNS.iter().map(|s| s.to_string()).collect();
-    all.extend(user_patterns);
+    all.extend(load_patterns(work_dir));
+    all.extend(
+        read_patterns(&work_dir.join(".gitignore"))
+            .into_iter()
+            .filter(|p| !p.starts_with('!')),
+    );
     PatternCache::from_strings(&all)
 }
 
@@ -417,6 +440,34 @@ mod tests {
 
         let patterns = load_patterns(dir.path());
         assert_eq!(patterns, vec!["*.log", "build/", "node_modules/"]);
+    }
+
+    #[test]
+    fn leading_slash_patterns_match() {
+        let cache = PatternCache::new(&["/target", "/build/", "/*.log"]);
+        assert!(cache.is_ignored("target"));
+        assert!(cache.is_dir_ignored("target"));
+        assert!(cache.is_dir_ignored("build"));
+        assert!(cache.is_ignored("build/out.o"));
+        assert!(cache.is_ignored("debug.log"));
+        assert!(!cache.is_ignored("src/main.rs"));
+    }
+
+    #[test]
+    fn gitignore_is_honored_without_negations() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".gitignore"),
+            "node_modules/\n*.tmp\n!keep.tmp\n",
+        )
+        .unwrap();
+        let cache = load_pattern_cache(dir.path());
+        assert!(cache.is_dir_ignored("node_modules"));
+        assert!(cache.is_ignored("x.tmp"));
+        // No negation support: the re-include is skipped, so an untracked
+        // keep.tmp stays ignored (a tracked one is never hidden).
+        assert!(cache.is_ignored("keep.tmp"));
+        assert!(!cache.is_ignored("src/lib.rs"));
     }
 
     #[test]

@@ -128,13 +128,20 @@ pub fn restore(repo: &Repo, cas: &FileCas, snapshot: &Snapshot) -> Result<(), Sn
         let leaf = repo
             .get_leaf(head)?
             .ok_or(SnapshotError::MissingHead(head))?;
-        if repo.get_timeline_head(&snapshot.timeline)? != Some(head) {
+        // What the working tree was checked out at before this restore, so
+        // files only that tree tracked go too.
+        let current_head = repo.get_timeline_head(&snapshot.timeline)?;
+        let from = match current_head {
+            Some(idx) => repo.get_leaf(idx)?.map(|l| l.tree_root),
+            None => None,
+        };
+        if current_head != Some(head) {
             // The seals this leaves behind are orphaned, not deleted — the
             // history is append-only — so they stay reachable by name.
             repo.set_timeline_head(&snapshot.timeline, head)?;
         }
         crate::failpoint::fail_point("oops.after_head");
-        ws.materialize(leaf.tree_root)?;
+        ws.materialize_from(from, leaf.tree_root)?;
     }
     crate::failpoint::fail_point("oops.after_materialize");
     ws.apply_changes(&snapshot.workspace_changes)?;
