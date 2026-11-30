@@ -75,15 +75,18 @@ pub fn tree_files(
 /// Three-way merge `(base → theirs)` onto the current head and seal the
 /// result. Returns without committing on conflicts or when the merge is a
 /// no-op. The caller materializes the new tree to the working directory.
+/// Trees rather than file maps, so merged files keep their modes.
 pub fn three_way_seal(
     repo: &mut Repo,
     cas: &FileCas,
-    base: &BTreeMap<String, B3Hash>,
-    theirs: &BTreeMap<String, B3Hash>,
+    base_tree: Option<B3Hash>,
+    theirs_tree: Option<B3Hash>,
     author: &str,
     message: &str,
 ) -> Result<ApplyOutcome, String> {
     let store = FsStore::new(cas);
+    let base = &tree_files(&store, base_tree)?;
+    let theirs = &tree_files(&store, theirs_tree)?;
 
     let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
     let head_tree = repo
@@ -104,7 +107,7 @@ pub fn three_way_seal(
     }
 
     let merged_tree = store
-        .build_tree_from_hash_map(&result.merged_files)
+        .build_merged_tree(&result.merged_files, base_tree, head_tree, theirs_tree)
         .map_err(|e| e.to_string())?;
     // The merged tree nodes were just written to the CAS without fsync; make
     // them durable before the commit record that references them lands, so a
@@ -165,21 +168,17 @@ mod tests {
         tree_files(&store, tree).unwrap()
     }
 
-    fn leaf_tree_files(repo: &Repo, cas: &FileCas, idx: u64) -> BTreeMap<String, B3Hash> {
-        let store = FsStore::new(cas);
-        let leaf = repo.get_leaf(idx).unwrap().unwrap();
-        tree_files(&store, Some(leaf.tree_root)).unwrap()
+    fn leaf_tree(repo: &Repo, idx: u64) -> Option<B3Hash> {
+        Some(repo.get_leaf(idx).unwrap().unwrap().tree_root)
     }
 
-    fn parent_tree_files(repo: &Repo, cas: &FileCas, idx: u64) -> BTreeMap<String, B3Hash> {
-        let store = FsStore::new(cas);
+    fn parent_tree(repo: &Repo, idx: u64) -> Option<B3Hash> {
         let leaf = repo.get_leaf(idx).unwrap().unwrap();
-        let parent_tree = if leaf.has_parent() {
+        if leaf.has_parent() {
             repo.get_leaf(leaf.prev_idx).unwrap().map(|l| l.tree_root)
         } else {
             None
-        };
-        tree_files(&store, parent_tree).unwrap()
+        }
     }
 
     #[test]
@@ -195,9 +194,9 @@ mod tests {
         );
 
         // Undo C2: base = C2's tree, theirs = C1's tree.
-        let base = leaf_tree_files(&repo, &cas, c2.index);
-        let theirs = parent_tree_files(&repo, &cas, c2.index);
-        let outcome = three_way_seal(&mut repo, &cas, &base, &theirs, "Test", "Undo C2").unwrap();
+        let base = leaf_tree(&repo, c2.index);
+        let theirs = parent_tree(&repo, c2.index);
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "Undo C2").unwrap();
 
         match outcome {
             ApplyOutcome::Applied(_) => {}
@@ -217,9 +216,9 @@ mod tests {
         let c1 = seal_tree(&mut repo, &cas, &[("a.txt", "v1")], "C1");
         seal_tree(&mut repo, &cas, &[("a.txt", "v1"), ("b.txt", "b")], "C2");
 
-        let base = leaf_tree_files(&repo, &cas, c1.index);
-        let theirs = parent_tree_files(&repo, &cas, c1.index); // empty
-        let outcome = three_way_seal(&mut repo, &cas, &base, &theirs, "Test", "Undo C1").unwrap();
+        let base = leaf_tree(&repo, c1.index);
+        let theirs = parent_tree(&repo, c1.index); // empty
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "Undo C1").unwrap();
 
         assert!(matches!(outcome, ApplyOutcome::Applied(_)));
         let files = head_files(&repo, &cas, dir.path());
@@ -235,9 +234,9 @@ mod tests {
         // C3 also touches a.txt → undoing C2 conflicts.
         seal_tree(&mut repo, &cas, &[("a.txt", "v3")], "C3");
 
-        let base = leaf_tree_files(&repo, &cas, c2.index);
-        let theirs = parent_tree_files(&repo, &cas, c2.index);
-        let outcome = three_way_seal(&mut repo, &cas, &base, &theirs, "Test", "Undo C2").unwrap();
+        let base = leaf_tree(&repo, c2.index);
+        let theirs = parent_tree(&repo, c2.index);
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "Undo C2").unwrap();
 
         match outcome {
             ApplyOutcome::Conflicts(paths) => assert_eq!(paths, vec!["a.txt".to_string()]),
@@ -274,9 +273,9 @@ mod tests {
         repo.switch_timeline("main").unwrap();
 
         // Pluck: base = picked's parent tree, theirs = picked's tree.
-        let base = parent_tree_files(&repo, &cas, picked.index);
-        let theirs = leaf_tree_files(&repo, &cas, picked.index);
-        let outcome = three_way_seal(&mut repo, &cas, &base, &theirs, "Test", "Fix").unwrap();
+        let base = parent_tree(&repo, picked.index);
+        let theirs = leaf_tree(&repo, picked.index);
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "Fix").unwrap();
 
         assert!(matches!(outcome, ApplyOutcome::Applied(_)));
         let files = head_files(&repo, &cas, dir.path());
@@ -286,15 +285,71 @@ mod tests {
     }
 
     #[test]
+    fn pluck_and_undo_keep_exec_bits_and_symlinks() {
+        use crate::fsmerkle::{MODE_EXEC, MODE_FILE, MODE_SYMLINK};
+        let (_dir, mut repo, cas) = setup();
+        let store = FsStore::new(&cas);
+        let blob = |content: &str| store.put_blob(content.as_bytes()).unwrap().0;
+        let seal = |repo: &mut Repo, entries: &[(&str, B3Hash, u32)], msg: &str| {
+            let map = entries
+                .iter()
+                .map(|(p, h, m)| (p.to_string(), (*h, *m)))
+                .collect();
+            let tree = store.build_tree_from_entries(&map).unwrap();
+            repo.commit(tree, "Test", msg).unwrap()
+        };
+        let (deploy, a, x, link) = (blob("#!/bin/sh\n"), blob("a"), blob("#!x\n"), blob("x.sh"));
+        let base = [("deploy.sh", deploy, MODE_EXEC), ("a.txt", a, MODE_FILE)];
+        seal(&mut repo, &base, "C1");
+
+        repo.create_timeline("side", None).unwrap();
+        repo.switch_timeline("side").unwrap();
+        let mut picked_files = base.to_vec();
+        picked_files.push(("x.sh", x, MODE_EXEC));
+        picked_files.push(("lx", link, MODE_SYMLINK));
+        let picked = seal(&mut repo, &picked_files, "add x");
+        repo.switch_timeline("main").unwrap();
+
+        let head_modes = |repo: &Repo| {
+            let idx = repo.get_timeline_head("main").unwrap().unwrap();
+            let tree = repo.get_leaf(idx).unwrap().unwrap().tree_root;
+            store.tree_blobs(Some(tree)).unwrap()
+        };
+        let (base, theirs) = (
+            parent_tree(&repo, picked.index),
+            leaf_tree(&repo, picked.index),
+        );
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "pluck").unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+        let modes = head_modes(&repo);
+        assert_eq!(
+            modes["deploy.sh"].1, MODE_EXEC,
+            "untouched exec bit survives"
+        );
+        assert_eq!(modes["x.sh"].1, MODE_EXEC);
+        assert_eq!(modes["lx"].1, MODE_SYMLINK);
+
+        let (base, theirs) = (
+            leaf_tree(&repo, picked.index),
+            parent_tree(&repo, picked.index),
+        );
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "undo").unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+        let modes = head_modes(&repo);
+        assert!(!modes.contains_key("x.sh") && !modes.contains_key("lx"));
+        assert_eq!(modes["deploy.sh"].1, MODE_EXEC);
+    }
+
+    #[test]
     fn pluck_already_applied_is_noop() {
         let (_dir, mut repo, cas) = setup();
         seal_tree(&mut repo, &cas, &[("a.txt", "v1")], "C1");
         let c2 = seal_tree(&mut repo, &cas, &[("a.txt", "v1"), ("b.txt", "b")], "C2");
 
         // Plucking C2 onto a head that already contains it.
-        let base = parent_tree_files(&repo, &cas, c2.index);
-        let theirs = leaf_tree_files(&repo, &cas, c2.index);
-        let outcome = three_way_seal(&mut repo, &cas, &base, &theirs, "Test", "again").unwrap();
+        let base = parent_tree(&repo, c2.index);
+        let theirs = leaf_tree(&repo, c2.index);
+        let outcome = three_way_seal(&mut repo, &cas, base, theirs, "Test", "again").unwrap();
         assert!(matches!(outcome, ApplyOutcome::NoChanges));
         assert_eq!(repo.walk_history("main").unwrap().len(), 2);
     }

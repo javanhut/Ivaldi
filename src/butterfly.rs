@@ -506,7 +506,7 @@ fn sync(
 
     let mut plan = match crate::fuse_op::plan_into(repo, source, target, Strategy::Auto)? {
         Planned::AlreadyFused => return Ok(Synced::Nothing),
-        Planned::Plan(plan) => plan,
+        Planned::Plan(plan) => *plan,
     };
     let layered = layer(repo, &mut plan)?;
     let source_hash = repo

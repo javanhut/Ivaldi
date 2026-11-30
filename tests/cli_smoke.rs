@@ -1021,3 +1021,50 @@ fn dotfile_gate_rejects_untracked_and_allowlist_records_only_confirmations() {
     assert!(!allowlist.contains(".gitattributes"), "{allowlist}");
     assert!(!allowlist.contains(".npmrc"), "{allowlist}");
 }
+
+/// A fuse keeps every file's mode: an executable and a symlink neither side
+/// touched stay what they are, and a side that made a script executable
+/// (alongside a content change) carries that into the merge.
+#[cfg(unix)]
+#[test]
+fn fuse_keeps_exec_bits_and_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    forge_with_identity(path);
+    let exec = |file: &str| {
+        std::fs::set_permissions(path.join(file), std::fs::Permissions::from_mode(0o755)).unwrap()
+    };
+    let is_exec = |file: &str| {
+        std::fs::metadata(path.join(file))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111
+            != 0
+    };
+    std::fs::write(path.join("deploy.sh"), "#!/bin/sh\n").unwrap();
+    exec("deploy.sh");
+    symlink("deploy.sh", path.join("run")).unwrap();
+    std::fs::write(path.join("tool.sh"), "t\n").unwrap();
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    ivaldi_ok(path, &["gather", "a.txt", "deploy.sh", "run", "tool.sh"]);
+    ivaldi_ok(path, &["seal", "init"]);
+
+    ivaldi_ok(path, &["timeline", "create", "feat"]);
+    std::fs::write(path.join("tool.sh"), "#!/bin/sh\necho tool\n").unwrap();
+    exec("tool.sh");
+    ivaldi_ok(path, &["gather", "tool.sh"]);
+    ivaldi_ok(path, &["seal", "feat"]);
+    ivaldi_ok(path, &["timeline", "switch", "main"]);
+    std::fs::write(path.join("a.txt"), "a\nmain\n").unwrap();
+    ivaldi_ok(path, &["gather", "a.txt"]);
+    ivaldi_ok(path, &["seal", "main"]);
+
+    ivaldi_ok(path, &["fuse", "feat"]);
+    assert!(is_exec("deploy.sh"), "untouched exec bit lost");
+    let run = std::fs::symlink_metadata(path.join("run")).unwrap();
+    assert!(run.file_type().is_symlink(), "untouched symlink flattened");
+    assert!(is_exec("tool.sh"), "feat's exec bit lost in the merge");
+    assert!(stdout(&ivaldi_ok(path, &["status"])).contains("clean"));
+}

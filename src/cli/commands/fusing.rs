@@ -199,7 +199,7 @@ pub(super) fn cmd_fuse(args: FuseArgs, quiet: bool) -> Result<(), String> {
     }
 
     let mut plan = match crate::fuse_op::plan(&repo, source, strategy).map_err(|e| e.to_string())? {
-        crate::fuse_op::Planned::Plan(plan) => plan,
+        crate::fuse_op::Planned::Plan(plan) => *plan,
         crate::fuse_op::Planned::AlreadyFused => {
             if !quiet {
                 println!(
@@ -528,12 +528,14 @@ fn continue_merge(
     let mut base_files = BTreeMap::new();
     let mut ours_files = BTreeMap::new();
     let mut theirs_files = BTreeMap::new();
+    let mut base_tree = None;
     if let Some(base_idx) = repo
         .merge_base(target_head, source_head)
         .map_err(|e| e.to_string())?
         && let Some(base_leaf) = repo.get_leaf(base_idx).map_err(|e| e.to_string())?
     {
         collect_blob_hashes(&store, base_leaf.tree_root, "", &mut base_files)?;
+        base_tree = Some(base_leaf.tree_root);
     }
     collect_blob_hashes(&store, target_leaf.tree_root, "", &mut ours_files)?;
     collect_blob_hashes(&store, source_leaf.tree_root, "", &mut theirs_files)?;
@@ -572,7 +574,12 @@ fn continue_merge(
     }
 
     let merged_tree = store
-        .build_tree_from_hash_map(&merged)
+        .build_merged_tree(
+            &merged,
+            base_tree,
+            Some(target_leaf.tree_root),
+            Some(source_leaf.tree_root),
+        )
         .map_err(|e| e.to_string())?;
 
     let author = repo.config().author().unwrap_or_else(|| "ivaldi".into());

@@ -431,6 +431,70 @@ impl<'a> FsStore<'a> {
         self.build_tree_from_entries(&entries)
     }
 
+    /// Every blob under `tree` as `path → (hash, mode)`; empty for `None`.
+    pub fn tree_blobs(
+        &self,
+        tree: Option<B3Hash>,
+    ) -> Result<BTreeMap<String, (B3Hash, u32)>, FsMerkleError> {
+        fn walk(
+            store: &FsStore<'_>,
+            tree: B3Hash,
+            prefix: &str,
+            out: &mut BTreeMap<String, (B3Hash, u32)>,
+        ) -> Result<(), FsMerkleError> {
+            for entry in store.load_tree(tree)?.entries {
+                let path = if prefix.is_empty() {
+                    entry.name
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                match entry.kind {
+                    NodeKind::Blob => {
+                        out.insert(path, (entry.hash, entry.mode));
+                    }
+                    NodeKind::Tree => walk(store, entry.hash, &path, out)?,
+                }
+            }
+            Ok(())
+        }
+        let mut out = BTreeMap::new();
+        if let Some(tree) = tree {
+            walk(self, tree, "", &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Build the tree of a three-way merge. `merged` is the merge engine's
+    /// `path → hash` result; each file's mode is merged from the three side
+    /// trees (see [`merged_mode`]), so exec bits and symlinks survive a fuse,
+    /// pluck, undo or sync instead of collapsing to plain files.
+    pub fn build_merged_tree(
+        &self,
+        merged: &BTreeMap<String, B3Hash>,
+        base: Option<B3Hash>,
+        ours: Option<B3Hash>,
+        theirs: Option<B3Hash>,
+    ) -> Result<B3Hash, FsMerkleError> {
+        let (base, ours, theirs) = (
+            self.tree_blobs(base)?,
+            self.tree_blobs(ours)?,
+            self.tree_blobs(theirs)?,
+        );
+        let entries = merged
+            .iter()
+            .map(|(path, &hash)| {
+                let mode = merged_mode(
+                    hash,
+                    base.get(path).copied(),
+                    ours.get(path).copied(),
+                    theirs.get(path).copied(),
+                );
+                (path.clone(), (hash, mode))
+            })
+            .collect();
+        self.build_tree_from_entries(&entries)
+    }
+
     /// Build a filesystem tree from `path → (blob hash, mode)`, blobs already
     /// in the CAS.
     pub fn build_tree_from_entries(
@@ -558,6 +622,34 @@ impl<'a> FsStore<'a> {
 
         let entry_vec: Vec<Entry> = entries.into_values().collect();
         self.put_tree(entry_vec)
+    }
+}
+
+/// The mode a merged file takes, merged three-way like its content: a side
+/// that kept the base's mode defers to the side that changed it. When both
+/// sides changed it differently, the mode follows whichever side's content
+/// the merge kept (ours when the content was merged or equal on both).
+pub fn merged_mode(
+    merged: B3Hash,
+    base: Option<(B3Hash, u32)>,
+    ours: Option<(B3Hash, u32)>,
+    theirs: Option<(B3Hash, u32)>,
+) -> u32 {
+    let base_mode = base.map(|(_, mode)| mode);
+    match (ours, theirs) {
+        (Some((_, o)), Some((_, t))) if o == t => o,
+        (Some((_, o)), Some((_, t))) if base_mode == Some(o) => t,
+        (Some((_, o)), Some((_, t))) if base_mode == Some(t) => o,
+        (Some((oh, o)), Some((th, t))) => {
+            if th == merged && oh != merged {
+                t
+            } else {
+                o
+            }
+        }
+        (Some((_, o)), None) => o,
+        (None, Some((_, t))) => t,
+        (None, None) => base_mode.unwrap_or(MODE_FILE),
     }
 }
 
@@ -874,6 +966,81 @@ impl From<crate::hamt::HamtError> for FsMerkleError {
 mod tests {
     use super::*;
     use crate::cas::MemoryCas;
+
+    #[test]
+    fn merged_mode_merges_three_way() {
+        let (a, b, m) = (
+            B3Hash::digest(b"a"),
+            B3Hash::digest(b"b"),
+            B3Hash::digest(b"m"),
+        );
+        let f = |h, mode| Some((h, mode));
+        // Untouched on both sides: kept, whatever it is.
+        assert_eq!(
+            merged_mode(a, f(a, MODE_EXEC), f(a, MODE_EXEC), f(a, MODE_EXEC)),
+            MODE_EXEC
+        );
+        assert_eq!(
+            merged_mode(
+                a,
+                f(a, MODE_SYMLINK),
+                f(a, MODE_SYMLINK),
+                f(a, MODE_SYMLINK)
+            ),
+            MODE_SYMLINK
+        );
+        // One side changed the mode, the other changed only content: both kept.
+        assert_eq!(
+            merged_mode(m, f(a, MODE_FILE), f(b, MODE_FILE), f(a, MODE_EXEC)),
+            MODE_EXEC
+        );
+        assert_eq!(
+            merged_mode(m, f(a, MODE_FILE), f(a, MODE_EXEC), f(b, MODE_FILE)),
+            MODE_EXEC
+        );
+        // A side dropping the exec bit is a change too.
+        assert_eq!(
+            merged_mode(a, f(a, MODE_EXEC), f(a, MODE_EXEC), f(a, MODE_FILE)),
+            MODE_FILE
+        );
+        // Both changed it differently: follow the side whose content won.
+        assert_eq!(
+            merged_mode(b, f(a, MODE_FILE), f(a, MODE_EXEC), f(b, MODE_SYMLINK)),
+            MODE_SYMLINK
+        );
+        assert_eq!(
+            merged_mode(a, f(a, MODE_FILE), f(a, MODE_EXEC), f(b, MODE_SYMLINK)),
+            MODE_EXEC
+        );
+        // Added on one side only.
+        assert_eq!(merged_mode(a, None, None, f(a, MODE_EXEC)), MODE_EXEC);
+        assert_eq!(merged_mode(a, None, f(a, MODE_SYMLINK), None), MODE_SYMLINK);
+        // Nowhere to take a mode from.
+        assert_eq!(merged_mode(a, None, None, None), MODE_FILE);
+    }
+
+    #[test]
+    fn build_merged_tree_keeps_modes_hash_map_flattens_them() {
+        let cas = MemoryCas::new();
+        let store = FsStore::new(&cas);
+        let (script, _) = store.put_blob(b"#!/bin/sh\n").unwrap();
+        let (link, _) = store.put_blob(b"bin/run.sh").unwrap();
+        let mut side = BTreeMap::new();
+        side.insert("bin/run.sh".to_string(), (script, MODE_EXEC));
+        side.insert("run".to_string(), (link, MODE_SYMLINK));
+        let tree = store.build_tree_from_entries(&side).unwrap();
+        let merged: BTreeMap<String, B3Hash> =
+            side.iter().map(|(p, (h, _))| (p.clone(), *h)).collect();
+
+        let kept = store
+            .build_merged_tree(&merged, Some(tree), Some(tree), Some(tree))
+            .unwrap();
+        assert_eq!(kept, tree);
+        let flat = store
+            .tree_blobs(Some(store.build_tree_from_hash_map(&merged).unwrap()))
+            .unwrap();
+        assert!(flat.values().all(|&(_, mode)| mode == MODE_FILE));
+    }
 
     fn big_entries(n: usize, salt: &str) -> Vec<Entry> {
         (0..n)

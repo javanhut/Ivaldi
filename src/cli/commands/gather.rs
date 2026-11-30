@@ -45,7 +45,8 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
     // Resolve the current timeline's tip tree so we can detect deletions
     // (paths in the parent tree that are missing from disk). For a brand-new
     // timeline with no parent commits the map is simply empty.
-    let parent_tree_files: std::collections::BTreeMap<String, crate::hash::B3Hash> = {
+    // With modes, so a chmod with unchanged bytes still counts as a change.
+    let parent_tree_blobs: std::collections::BTreeMap<String, (crate::hash::B3Hash, u32)> = {
         let repo = open_repo()?;
         let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
         match repo
@@ -55,12 +56,17 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
             .map(|l| l.tree_root)
         {
             Some(root) if !args.files.is_empty() && args.files != ["."] && !args.patch => ws
-                .list_tree_files_matching(root, &args.files)
+                .list_tree_blobs_matching(root, &args.files)
                 .map_err(|e| e.to_string())?,
-            Some(root) => ws.list_tree_files(root).map_err(|e| e.to_string())?,
+            Some(root) => ws.list_tree_blobs(root).map_err(|e| e.to_string())?,
             None => std::collections::BTreeMap::new(),
         }
     };
+    let parent_tree_files: std::collections::BTreeMap<String, crate::hash::B3Hash> =
+        parent_tree_blobs
+            .iter()
+            .map(|(path, &(hash, _))| (path.clone(), hash))
+            .collect();
 
     if args.patch {
         let staged = run_patch_session(
@@ -247,10 +253,16 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
     let mut modified: Vec<String> = Vec::new();
     for path in &all_gathered {
         let staged_hash = ws.staging.staged_files().get(path).copied();
-        match parent_tree_files.get(path) {
+        match parent_tree_blobs.get(path) {
             None => added.push(path.clone()),
-            Some(parent_hash) => {
-                if staged_hash.as_ref() == Some(parent_hash) {
+            Some(&(parent_hash, parent_mode)) => {
+                // Unchanged only if the mode is too (an unobservable mode,
+                // on a platform without exec bits, is never a change).
+                let same_mode = ws
+                    .staging
+                    .staged_mode(path)
+                    .is_none_or(|mode| mode == parent_mode);
+                if staged_hash == Some(parent_hash) && same_mode {
                     ws.staging.unstage(path);
                 } else {
                     modified.push(path.clone());

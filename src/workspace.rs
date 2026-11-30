@@ -861,21 +861,24 @@ impl<'a> Workspace<'a> {
             let parent = file_map.get(path).copied();
             // Unchanged content sealed whole before a format-3 migration
             // keeps its old hash rather than being re-encoded as a change.
-            if let Some((parent_hash, _)) = parent
-                && parent_hash != *hash
-                && store
-                    .same_content_as_unchunked(parent_hash, *hash)
-                    .map_err(WorkspaceError::FsMerkle)?
-            {
-                continue;
-            }
+            let hash = match parent {
+                Some((parent_hash, _))
+                    if parent_hash != *hash
+                        && store
+                            .same_content_as_unchunked(parent_hash, *hash)
+                            .map_err(WorkspaceError::FsMerkle)? =>
+                {
+                    parent_hash
+                }
+                _ => *hash,
+            };
             let mode = self
                 .staging
                 .staged_mode(path)
                 .or_else(|| disk_mode(&self.work_dir.join(path)))
                 .or(parent.map(|(_, mode)| mode))
                 .unwrap_or(fsmerkle::MODE_FILE);
-            file_map.insert(path.clone(), (*hash, mode));
+            file_map.insert(path.clone(), (hash, mode));
         }
 
         store
@@ -905,6 +908,32 @@ impl<'a> Workspace<'a> {
         tree_hash: B3Hash,
         paths: &[String],
     ) -> Result<BTreeMap<String, B3Hash>, WorkspaceError> {
+        Ok(self
+            .list_tree_blobs_matching(tree_hash, paths)?
+            .into_iter()
+            .map(|(path, (hash, _))| (path, hash))
+            .collect())
+    }
+
+    /// Every blob path in a stored tree as `path → (hash, mode)`.
+    pub fn list_tree_blobs(
+        &self,
+        tree_hash: B3Hash,
+    ) -> Result<BTreeMap<String, (B3Hash, u32)>, WorkspaceError> {
+        let store = FsStore::new(self.cas);
+        let mut files = BTreeMap::new();
+        if tree_hash != B3Hash::ZERO {
+            self.collect_tree_blobs(&store, tree_hash, "", &mut files)?;
+        }
+        Ok(files)
+    }
+
+    /// [`Self::list_tree_files_matching`] with each blob's mode.
+    pub fn list_tree_blobs_matching(
+        &self,
+        tree_hash: B3Hash,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, (B3Hash, u32)>, WorkspaceError> {
         let store = FsStore::new(self.cas);
         let mut files = BTreeMap::new();
         for path in paths {
@@ -913,7 +942,7 @@ impl<'a> Workspace<'a> {
                 .filter(|s| !s.is_empty() && *s != ".")
                 .collect();
             if parts.is_empty() || parts.contains(&"..") {
-                return self.list_tree_files(tree_hash);
+                return self.list_tree_blobs(tree_hash);
             }
             let mut root = tree_hash;
             for (i, part) in parts.iter().enumerate() {
@@ -926,9 +955,9 @@ impl<'a> Workspace<'a> {
                 };
                 if i + 1 == parts.len() {
                     if entry.kind == NodeKind::Tree {
-                        self.collect_tree_files(&store, entry.hash, &parts.join("/"), &mut files)?;
+                        self.collect_tree_blobs(&store, entry.hash, &parts.join("/"), &mut files)?;
                     } else {
-                        files.insert(path.clone(), entry.hash);
+                        files.insert(path.clone(), (entry.hash, entry.mode));
                     }
                 } else if entry.kind == NodeKind::Tree {
                     root = entry.hash;
@@ -951,14 +980,18 @@ impl<'a> Workspace<'a> {
         last_tree: Option<B3Hash>,
         ignore: &PatternCache,
     ) -> Result<Vec<WorkspaceFile>, WorkspaceError> {
-        // Build set of known files from last seal
-        let mut known_files: BTreeMap<String, B3Hash> = BTreeMap::new();
+        // Build set of known files from last seal, with their modes.
+        let mut known_blobs: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
         if let Some(tree_hash) = last_tree
             && tree_hash != B3Hash::ZERO
         {
             let store = FsStore::new(self.cas);
-            self.collect_tree_files(&store, tree_hash, "", &mut known_files)?;
+            self.collect_tree_blobs(&store, tree_hash, "", &mut known_blobs)?;
         }
+        let known_files: BTreeMap<String, B3Hash> = known_blobs
+            .iter()
+            .map(|(path, &(hash, _))| (path.clone(), hash))
+            .collect();
 
         // Paths marked with `ivaldi skip` are hidden from status entirely.
         let disk_files: Vec<String> = self
@@ -973,12 +1006,16 @@ impl<'a> Workspace<'a> {
 
         // Check each file on disk
         for path in &disk_files {
-            let current_hash = self.hash_working_file(path)?;
+            let (current_hash, disk_mode) = self.hash_working_entry(path)?;
 
             let state = if self.staging.is_staged(path) {
                 FileState::Staged
-            } else if let Some(known_hash) = known_files.get(path.as_str()) {
-                if *known_hash == current_hash || self.matches_unchunked(path, *known_hash)? {
+            } else if let Some(&(known_hash, known_mode)) = known_blobs.get(path.as_str()) {
+                // A chmod is a change even when the bytes are not.
+                let same_mode = disk_mode.is_none_or(|mode| mode == known_mode);
+                if same_mode
+                    && (known_hash == current_hash || self.matches_unchunked(path, known_hash)?)
+                {
                     FileState::Unmodified
                 } else {
                     FileState::Modified
@@ -1014,14 +1051,28 @@ impl<'a> Workspace<'a> {
 
     /// Hash with bounded memory; repeated status/gather share the stat cache.
     fn hash_working_file(&self, path: &str) -> Result<B3Hash, WorkspaceError> {
+        self.hash_working_entry(path).map(|(hash, _)| hash)
+    }
+
+    /// [`Self::hash_working_file`] plus the tree mode on disk, from the same
+    /// lstat. The mode is `None` where it can't be observed (no exec bits on
+    /// this platform), and then never counts as a change.
+    fn hash_working_entry(&self, path: &str) -> Result<(B3Hash, Option<u32>), WorkspaceError> {
         let full_path = self.work_dir.join(path);
-        // A symlink hashes as its target text; it has no stamp to cache by.
-        if let Some(target) = symlink_bytes(&full_path)? {
-            return Ok(BlobNode::hash_content(&target));
-        }
         let before = Stamp::read(&full_path);
+        // No stamp: a symlink (hashed as its target text, nothing to cache
+        // by) or a platform without stamps.
+        if before.is_none()
+            && let Some(target) = symlink_bytes(&full_path)?
+        {
+            return Ok((
+                BlobNode::hash_content(&target),
+                Some(fsmerkle::MODE_SYMLINK),
+            ));
+        }
+        let mode = before.as_ref().map(Stamp::tree_mode);
         if let Some(hash) = self.file_cache.borrow().lookup(path, &before) {
-            return Ok(hash);
+            return Ok((hash, mode));
         }
         let observed = FileCache::now();
         let mut file = fs::File::open(&full_path).map_err(WorkspaceError::Io)?;
@@ -1040,7 +1091,7 @@ impl<'a> Workspace<'a> {
         self.file_cache
             .borrow_mut()
             .record(path, before, after, hash, observed);
-        Ok(hash)
+        Ok((hash, mode))
     }
 
     /// Whether the working file at `path` holds the content of `known`,

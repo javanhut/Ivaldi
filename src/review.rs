@@ -344,7 +344,12 @@ pub fn merge_review(repo: &mut Repo, review_id: u64) -> Result<Review, RepoError
 
     // Build merged tree and commit
     let merged_tree = store
-        .build_tree_from_hash_map(&result.merged_files)
+        .build_merged_tree(
+            &result.merged_files,
+            None,
+            Some(target_leaf.tree_root),
+            Some(source_leaf.tree_root),
+        )
         .map_err(|e| RepoError::Other(e.to_string()))?;
 
     let cfg = config::load_config(&repo.ivaldi_dir);

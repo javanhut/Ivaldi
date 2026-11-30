@@ -333,21 +333,18 @@ pub(super) fn resolve_for_pick(
     Ok((idx, leaf))
 }
 
-/// Tree file-map of a leaf's parent (empty when the leaf is a timeline's
-/// first seal).
-pub(super) fn parent_tree_files_of(
+/// Tree of a leaf's parent (`None` when the leaf is a timeline's first seal).
+pub(super) fn parent_tree_of(
     repo: &Repo,
-    store: &crate::fsmerkle::FsStore<'_>,
     leaf: &crate::leaf::Leaf,
-) -> Result<std::collections::BTreeMap<String, crate::hash::B3Hash>, String> {
-    let parent_tree = if leaf.has_parent() {
-        repo.get_leaf(leaf.prev_idx)
-            .map_err(|e| e.to_string())?
-            .map(|l| l.tree_root)
-    } else {
-        None
-    };
-    crate::pick::tree_files(store, parent_tree)
+) -> Result<Option<crate::hash::B3Hash>, String> {
+    if !leaf.has_parent() {
+        return Ok(None);
+    }
+    Ok(repo
+        .get_leaf(leaf.prev_idx)
+        .map_err(|e| e.to_string())?
+        .map(|l| l.tree_root))
 }
 
 /// Finish a successful undo/pluck: report or materialize.
@@ -410,11 +407,10 @@ pub(super) fn cmd_undo(args: UndoArgs, quiet: bool) -> Result<(), String> {
     let ws = Workspace::new(&cas, &ctx.work_dir, &ctx.ivaldi_dir);
 
     let (_idx, leaf) = resolve_for_pick(&repo, &ws, &args.seal, "undo")?;
-    let store = crate::fsmerkle::FsStore::new(&cas);
 
     // undo: base = the seal's tree, theirs = its parent's tree.
-    let base = crate::pick::tree_files(&store, Some(leaf.tree_root))?;
-    let theirs = parent_tree_files_of(&repo, &store, &leaf)?;
+    let base = Some(leaf.tree_root);
+    let theirs = parent_tree_of(&repo, &leaf)?;
 
     let first_line = leaf.message.lines().next().unwrap_or("").to_string();
     let seal_label = repo
@@ -435,7 +431,7 @@ pub(super) fn cmd_undo(args: UndoArgs, quiet: bool) -> Result<(), String> {
     let author = cfg.author()
         .ok_or("user.name and user.email not configured. Run:\n  ivaldi config --set user.name \"Your Name\"\n  ivaldi config --set user.email \"you@example.com\"")?;
 
-    let outcome = crate::pick::three_way_seal(&mut repo, &cas, &base, &theirs, &author, &message)?;
+    let outcome = crate::pick::three_way_seal(&mut repo, &cas, base, theirs, &author, &message)?;
     drop(repo);
     finish_pick(outcome, &cas, &ctx, "undo", quiet)
 }
@@ -447,11 +443,10 @@ pub(super) fn cmd_pluck(args: PluckArgs, quiet: bool) -> Result<(), String> {
     let ws = Workspace::new(&cas, &ctx.work_dir, &ctx.ivaldi_dir);
 
     let (_idx, leaf) = resolve_for_pick(&repo, &ws, &args.seal, "pluck")?;
-    let store = crate::fsmerkle::FsStore::new(&cas);
 
     // pluck: base = the seal's parent tree, theirs = the seal's tree.
-    let base = parent_tree_files_of(&repo, &store, &leaf)?;
-    let theirs = crate::pick::tree_files(&store, Some(leaf.tree_root))?;
+    let base = parent_tree_of(&repo, &leaf)?;
+    let theirs = Some(leaf.tree_root);
 
     let seal_label = repo
         .get_seal_name(leaf.hash())
@@ -471,7 +466,7 @@ pub(super) fn cmd_pluck(args: PluckArgs, quiet: bool) -> Result<(), String> {
     let author = cfg.author()
         .ok_or("user.name and user.email not configured. Run:\n  ivaldi config --set user.name \"Your Name\"\n  ivaldi config --set user.email \"you@example.com\"")?;
 
-    let outcome = crate::pick::three_way_seal(&mut repo, &cas, &base, &theirs, &author, &message)?;
+    let outcome = crate::pick::three_way_seal(&mut repo, &cas, base, theirs, &author, &message)?;
     drop(repo);
     finish_pick(outcome, &cas, &ctx, "pluck", quiet)
 }

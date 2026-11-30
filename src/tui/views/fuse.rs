@@ -155,7 +155,7 @@ impl FuseView {
         }
 
         let plan = match crate::fuse_op::plan(&ctx.repo, &source, self.current_strategy()) {
-            Ok(Planned::Plan(plan)) => plan,
+            Ok(Planned::Plan(plan)) => *plan,
             Ok(Planned::AlreadyFused) => {
                 return Action::Success(format!("'{source}' is already fused — nothing to do"));
             }

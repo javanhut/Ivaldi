@@ -38,6 +38,10 @@ pub struct FusePlan {
     /// Tree at `target_head`: what the working directory goes back to while
     /// uncommitted work is set aside.
     pub target_tree: B3Hash,
+    /// Tree at `source_head`, and at the merge base when there is one: with
+    /// `target_tree`, what each merged file's mode is merged from.
+    pub source_tree: B3Hash,
+    pub base_tree: Option<B3Hash>,
     /// Everything the engine merged by itself. A front end adds its answers
     /// for `conflicts` here before calling [`seal`].
     pub merged_files: BTreeMap<String, B3Hash>,
@@ -49,7 +53,7 @@ pub enum Planned {
     /// The source is already reachable from the target: nothing to do. Also
     /// what makes retrying a fuse that died after its seal a clean no-op.
     AlreadyFused,
-    Plan(FusePlan),
+    Plan(Box<FusePlan>),
 }
 
 /// Work out the fuse of `source` into the current timeline. Read-only, apart
@@ -83,12 +87,13 @@ pub fn plan_into(
     let ws = Workspace::new(&repo.cas, &repo.work_dir, &repo.ivaldi_dir);
     // The lowest common ancestor's tree is the merge base. Without it every
     // file that differs between the sides would look like a conflict.
-    let base_files = match repo.merge_base(target_head, source_head)? {
+    let base_tree = match repo.merge_base(target_head, source_head)? {
         Some(base_idx) if base_idx == source_head => return Ok(Planned::AlreadyFused),
-        Some(base_idx) => match repo.get_leaf(base_idx)? {
-            Some(base_leaf) => ws.list_tree_files(base_leaf.tree_root)?,
-            None => BTreeMap::new(),
-        },
+        Some(base_idx) => repo.get_leaf(base_idx)?.map(|leaf| leaf.tree_root),
+        None => None,
+    };
+    let base_files = match base_tree {
+        Some(tree) => ws.list_tree_files(tree)?,
         None => BTreeMap::new(),
     };
     let ours_files = ws.list_tree_files(target_leaf.tree_root)?;
@@ -96,15 +101,17 @@ pub fn plan_into(
 
     let store = FsStore::new(&repo.cas);
     let result = FuseEngine::fuse(&store, &base_files, &ours_files, &theirs_files, strategy);
-    Ok(Planned::Plan(FusePlan {
+    Ok(Planned::Plan(Box::new(FusePlan {
         source: source.to_string(),
         target,
         source_head,
         target_head,
         target_tree: target_leaf.tree_root,
+        source_tree: source_leaf.tree_root,
+        base_tree,
         merged_files: result.merged_files,
         conflicts: result.conflicts,
-    }))
+    })))
 }
 
 /// Step one of carrying uncommitted work through a fuse (see [`crate::carry`]):
@@ -208,7 +215,12 @@ pub fn seal_onto(repo: &mut Repo, plan: &FusePlan) -> Result<CommitResult, FuseO
 /// The merge seal itself, shared by [`seal`] and [`seal_onto`]. Returns the
 /// seal and the merged tree.
 fn commit_fused(repo: &mut Repo, plan: &FusePlan) -> Result<(CommitResult, B3Hash), FuseOpError> {
-    let merged_tree = FsStore::new(&repo.cas).build_tree_from_hash_map(&plan.merged_files)?;
+    let merged_tree = FsStore::new(&repo.cas).build_merged_tree(
+        &plan.merged_files,
+        plan.base_tree,
+        Some(plan.target_tree),
+        Some(plan.source_tree),
+    )?;
 
     let author = repo.config().author().unwrap_or_else(|| "ivaldi".into());
     let now = std::time::SystemTime::now()

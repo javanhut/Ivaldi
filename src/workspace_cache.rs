@@ -25,6 +25,16 @@ impl Stamp {
         self.size
     }
 
+    /// The tree mode this regular file is tracked with: executable when any
+    /// exec bit is set, as git decides it.
+    pub(crate) fn tree_mode(&self) -> u32 {
+        if self.mode & 0o111 != 0 {
+            crate::fsmerkle::MODE_EXEC
+        } else {
+            crate::fsmerkle::MODE_FILE
+        }
+    }
+
     pub(crate) fn read(path: &Path) -> Option<Self> {
         // Platforms without change-time and stable identity fall back to
         // content reads. mtime + size alone misses restored-timestamp edits.

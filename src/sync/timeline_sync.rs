@@ -591,24 +591,24 @@ fn sync_diverged(
     let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
     let store = FsStore::new(&cas);
 
-    let base_files = if let Some(ancestor_idx) = common_ancestor_idx {
-        get_tree_files(repo, &store, ancestor_idx)?
-    } else {
-        BTreeMap::new()
+    // Each side's tree; the file maps merge content, the trees merge modes.
+    let tree_of = |idx: Option<u64>| -> Result<Option<B3Hash>, SyncError> {
+        Ok(match idx {
+            Some(idx) => Some(
+                repo.get_leaf(idx)?
+                    .ok_or_else(|| SyncError::Other(format!("leaf {} not found", idx)))?
+                    .tree_root,
+            ),
+            None => None,
+        })
     };
-
-    let our_files = if let Some(head_idx) = local_head_idx {
-        get_tree_files(repo, &store, head_idx)?
-    } else {
-        BTreeMap::new()
-    };
-
+    let base_tree = tree_of(common_ancestor_idx)?;
+    let our_tree = tree_of(local_head_idx)?;
     let their_head_idx = repo.get_timeline_head(&temp_timeline)?;
-    let their_files = if let Some(idx) = their_head_idx {
-        get_tree_files(repo, &store, idx)?
-    } else {
-        BTreeMap::new()
-    };
+    let their_tree = tree_of(their_head_idx)?;
+    let base_files = crate::pick::tree_files(&store, base_tree).map_err(SyncError::Other)?;
+    let our_files = crate::pick::tree_files(&store, our_tree).map_err(SyncError::Other)?;
+    let their_files = crate::pick::tree_files(&store, their_tree).map_err(SyncError::Other)?;
 
     // Auto-fuse
     let fuse_result = crate::fuse::FuseEngine::fuse(
@@ -700,7 +700,7 @@ fn sync_diverged(
     }
 
     // Build merged tree
-    let merged_tree = store.build_tree_from_hash_map(&merged_files)?;
+    let merged_tree = store.build_merged_tree(&merged_files, base_tree, our_tree, their_tree)?;
 
     // Create fuse commit
     let their_head = their_head_idx.unwrap_or(crate::leaf::NO_PARENT);
