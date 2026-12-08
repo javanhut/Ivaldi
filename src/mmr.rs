@@ -207,8 +207,8 @@ impl Mmr {
         let mut temp_peaks: Vec<(u32, B3Hash, usize, usize)> = Vec::new();
         // Each peak tracks: (height, hash, start_leaf_idx, end_leaf_idx_exclusive)
 
-        for i in 0..self.leaves.len() {
-            let leaf_hash = compute_leaf_hash(self.leaves[i].hash());
+        for (i, leaf) in self.leaves.iter().enumerate() {
+            let leaf_hash = compute_leaf_hash(leaf.hash());
             let mut new_peak = (0u32, leaf_hash, i, i + 1);
 
             while let Some(last) = temp_peaks.last() {

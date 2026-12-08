@@ -582,8 +582,8 @@ fn handshake_initiator(
         .map_err(|e: snow::Error| P2pError::Handshake(e.to_string()))?;
     let mut h = snow::Builder::new(params)
         .local_private_key(&identity.secret)
-        .prologue(NOISE_PROLOGUE)
-        .build_initiator()
+        .and_then(|b| b.prologue(NOISE_PROLOGUE))
+        .and_then(|b| b.build_initiator())
         .map_err(|e| P2pError::Handshake(e.to_string()))?;
 
     let mut buf = vec![0u8; NOISE_MSG_MAX];
@@ -619,8 +619,8 @@ fn handshake_responder(
         .map_err(|e: snow::Error| P2pError::Handshake(e.to_string()))?;
     let mut h = snow::Builder::new(params)
         .local_private_key(&identity.secret)
-        .prologue(NOISE_PROLOGUE)
-        .build_responder()
+        .and_then(|b| b.prologue(NOISE_PROLOGUE))
+        .and_then(|b| b.build_responder())
         .map_err(|e| P2pError::Handshake(e.to_string()))?;
 
     let mut buf = vec![0u8; NOISE_MSG_MAX];
