@@ -56,6 +56,8 @@ impl Rule {
         if pattern.is_empty() {
             return None;
         }
+        // As in git, a slash anywhere but the end anchors the pattern.
+        let anchored = anchored || pattern.contains('/');
         let kind = if let Some((prefix, suffix)) = pattern.split_once("**") {
             RuleKind::DoubleStar(
                 prefix.trim_start_matches('/').to_string(),
@@ -85,16 +87,18 @@ impl Rule {
             (RuleKind::Literal(p), true) => path == p,
             (RuleKind::Literal(p), false) => path == p || basename == p,
             // Anchored: whole path, `*` never crossing a `/`.
-            (RuleKind::Glob(p), true) => {
-                p.split('/').count() == path.split('/').count()
-                    && p.split('/')
-                        .zip(path.split('/'))
-                        .all(|(p, s)| glob_match(p, s))
-            }
-            (RuleKind::Glob(p), false) => glob_match(p, path) || glob_match(p, basename),
+            (RuleKind::Glob(p), true) => segments_match(p, path),
+            (RuleKind::Glob(p), false) => glob_match(p, basename),
+            // `suffix` may span segments (`**/obj/*.o`): try every tail of
+            // the path below `prefix`, the basename being the last.
             (RuleKind::DoubleStar(prefix, suffix), _) => {
-                (prefix.is_empty() || path.starts_with(prefix.as_str()))
-                    && (suffix.is_empty() || glob_match(suffix, basename))
+                let Some(rest) = path.strip_prefix(prefix.as_str()) else {
+                    return false;
+                };
+                suffix.is_empty()
+                    || std::iter::once(rest)
+                        .chain(rest.match_indices('/').map(|(i, _)| &rest[i + 1..]))
+                        .any(|tail| segments_match(suffix, tail))
             }
         }
     }
@@ -172,6 +176,12 @@ impl PatternCache {
         Self::policy(path).unwrap_or_else(|| self.verdict(path, Some(false)) == Some(true))
     }
 
+    /// Excluded by the ignore rules alone (parents included), without the
+    /// dotfile and security policy.
+    pub(crate) fn rules_exclude(&self, path: &str, is_dir: bool) -> bool {
+        self.excluded(path, Some(is_dir))
+    }
+
     /// [`Self::is_dir_ignored`] for a directory reached by such a walk.
     pub(crate) fn is_walked_dir_ignored(&self, dir_path: &str) -> bool {
         security_dir(dir_path) || self.verdict(dir_path, Some(true)) == Some(true)
@@ -208,16 +218,69 @@ fn read_patterns(ignore_file: &Path) -> Vec<String> {
 }
 
 /// Load a complete pattern cache: default patterns + .ivaldiignore +
-/// .gitignore + security patterns.
+/// .gitignore + security patterns, then the `.ivaldiignore` and
+/// `.gitignore` files of every directory the root rules don't exclude.
 ///
 /// `.gitignore` is honored because repositories imported at format 4 keep it
 /// under its own name (see `git_remote::imported_entry_name`). Rules apply in
-/// order, `.ivaldiignore` first, so a `.gitignore` rule can override it.
+/// order, `.ivaldiignore` first, so a `.gitignore` rule can override it, and
+/// a nested file's rules come after its ancestors', so the deeper file wins.
 pub fn load_pattern_cache(work_dir: &Path) -> PatternCache {
     let mut all: Vec<String> = DEFAULT_PATTERNS.iter().map(|s| s.to_string()).collect();
     all.extend(load_patterns(work_dir));
     all.extend(read_patterns(&work_dir.join(".gitignore")));
+    let root = PatternCache::from_strings(&all);
+    collect_nested(work_dir, "", &root, &mut all);
     PatternCache::from_strings(&all)
+}
+
+// ponytail: one extra directory walk per load; switch to a lazily filled
+// per-directory cache if it shows up in profiles on very large trees.
+fn collect_nested(dir: &Path, rel: &str, root: &PatternCache, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let sub = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            (sub, e.path())
+        })
+        .filter(|(sub, _)| !is_reserved(sub) && !root.is_walked_dir_ignored(sub))
+        .collect();
+    // Directory order from the OS is arbitrary; rule order must not be.
+    subdirs.sort();
+    for (sub, path) in subdirs {
+        for file in [".ivaldiignore", ".gitignore"] {
+            out.extend(
+                read_patterns(&path.join(file))
+                    .iter()
+                    .map(|p| rebase(&sub, p)),
+            );
+        }
+        collect_nested(&path, &sub, root, out);
+    }
+}
+
+/// A rule read from `dir/.ivaldiignore`, rewritten relative to the root:
+/// a pattern with a slash is anchored at `dir`, one without matches at any
+/// depth below it.
+fn rebase(dir: &str, raw: &str) -> String {
+    let (bang, p) = match raw.strip_prefix('!') {
+        Some(p) => ("!", p),
+        None => ("", raw),
+    };
+    if p.trim_end_matches('/').contains('/') {
+        format!("{bang}/{dir}/{}", p.trim_start_matches('/'))
+    } else {
+        format!("{bang}{dir}/**/{p}")
+    }
 }
 
 /// Check if a path matches a security-blocked pattern (`.env`, `.env.*`, `.venv`).
@@ -258,6 +321,16 @@ pub fn is_reserved(path: &str) -> bool {
 
 fn path_basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `pattern` and `path` have the same number of segments and each segment
+/// glob-matches, so `*` never crosses a `/`.
+fn segments_match(pattern: &str, path: &str) -> bool {
+    pattern.split('/').count() == path.split('/').count()
+        && pattern
+            .split('/')
+            .zip(path.split('/'))
+            .all(|(p, s)| glob_match(p, s))
 }
 
 /// Simple glob matching supporting `*`, `?`, and `[...]` character classes.
@@ -536,6 +609,71 @@ mod tests {
         ] {
             assert!(!is_reserved(path), "{path}");
         }
+    }
+
+    #[test]
+    fn a_middle_slash_anchors_and_star_stays_in_its_segment() {
+        let cache = PatternCache::new(&["src/*.md", "docs/api"]);
+        assert!(cache.is_ignored("src/notes.md"));
+        assert!(!cache.is_ignored("src/gen/deep.md"), "* crossed a /");
+        assert!(!cache.is_ignored("lib/src/notes.md"), "not anchored");
+        assert!(cache.is_dir_ignored("docs/api"));
+        assert!(!cache.is_dir_ignored("x/docs/api"));
+    }
+
+    #[test]
+    fn double_star_suffix_may_span_segments() {
+        let cache = PatternCache::new(&["**/obj/*.o", "a/**/b/c.txt"]);
+        assert!(cache.is_ignored("obj/x.o"));
+        assert!(cache.is_ignored("build/obj/x.o"));
+        assert!(cache.is_ignored("deep/build/obj/x.o"));
+        assert!(!cache.is_ignored("build/obj/sub/x.o"));
+        assert!(!cache.is_ignored("build/x.o"));
+        assert!(cache.is_ignored("a/b/c.txt"));
+        assert!(cache.is_ignored("a/x/y/b/c.txt"));
+        assert!(!cache.is_ignored("z/a/b/c.txt"));
+    }
+
+    #[test]
+    fn nested_ignore_files_apply_below_their_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/gen")).unwrap();
+        fs::create_dir_all(root.join("lib/gen")).unwrap();
+        fs::create_dir_all(root.join("vendor/pkg")).unwrap();
+        fs::write(root.join(".ivaldiignore"), "*.log\nvendor/\n").unwrap();
+        fs::write(
+            root.join("src/.ivaldiignore"),
+            "gen/\n/top.txt\n!keep.log\n",
+        )
+        .unwrap();
+        fs::write(root.join("lib/.gitignore"), "*.tmp\n").unwrap();
+        // Inside an excluded directory: never consulted.
+        fs::write(root.join("vendor/pkg/.ivaldiignore"), "!*.log\n").unwrap();
+
+        let cache = load_pattern_cache(root);
+        assert!(cache.is_dir_ignored("src/gen"));
+        assert!(cache.is_dir_ignored("src/a/gen"), "unslashed: any depth");
+        assert!(!cache.is_dir_ignored("lib/gen"), "only below src/");
+        assert!(cache.is_ignored("src/top.txt"));
+        assert!(
+            !cache.is_ignored("src/a/top.txt"),
+            "slashed: anchored at src/"
+        );
+        assert!(cache.is_ignored("src/x.log"), "root rules still apply");
+        assert!(!cache.is_ignored("src/keep.log"), "deeper file wins");
+        assert!(cache.is_ignored("keep.log"), "negation scoped to src/");
+        assert!(cache.is_ignored("lib/a.tmp"));
+        assert!(!cache.is_ignored("a.tmp"));
+        assert!(cache.is_ignored("vendor/pkg/x.log"));
+    }
+
+    #[test]
+    fn rules_exclude_ignores_the_dotfile_policy() {
+        let cache = PatternCache::new(&[".DS_Store", "*.log"]);
+        assert!(cache.rules_exclude(".DS_Store", false));
+        assert!(!cache.rules_exclude(".npmrc", false));
+        assert!(cache.rules_exclude("a/b.log", false));
     }
 
     #[test]

@@ -283,6 +283,37 @@ pub(super) fn cmd_discard(args: DiscardArgs, quiet: bool) -> Result<(), String> 
     let cas = FileCas::new(ctx.ivaldi_dir.join("objects")).map_err(|e| e.to_string())?;
     let mut ws = Workspace::new(&cas, &ctx.work_dir, &ctx.ivaldi_dir);
 
+    if args.untrack {
+        let files: Vec<String> = args
+            .files
+            .iter()
+            .map(|f| crate::workspace::normalize_rel_path(f))
+            .collect();
+        let repo = open_repo()?;
+        let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
+        let tracked = match repo
+            .get_timeline_head(&timeline)
+            .map_err(|e| e.to_string())?
+            .and_then(|idx| repo.get_leaf(idx).ok().flatten())
+        {
+            Some(leaf) => ws
+                .list_tree_files_matching(leaf.tree_root, &files)
+                .map_err(|e| e.to_string())?,
+            None => Default::default(),
+        };
+        if tracked.is_empty() {
+            return Err(format!("not tracked: '{}'", files.join("', '")));
+        }
+        for path in tracked.keys() {
+            ws.staging.stage_deletion(path.clone());
+            if !quiet {
+                println!("  untracked: {}", path);
+            }
+        }
+        ws.save().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     if args.files.is_empty() {
         ws.staging.clear();
         if !quiet {

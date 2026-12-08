@@ -20,7 +20,15 @@ Controls which files are excluded from version control. Supports glob patterns, 
 | `!keep.log` | Re-include something an earlier rule excluded |
 | `# comment` | Comment line (ignored) |
 
-Rules apply in order and the last match wins, as in git. A path under an
+Rules apply in order and the last match wins, as in git. A slash anywhere
+but the end anchors a pattern to the directory of its ignore file
+(`src/*.md` matches `src/a.md`, not `src/x/a.md`); `*` never crosses a `/`.
+`**` matches any number of directories, including across segments
+(`**/obj/*.o`, `a/**/b.txt`).
+
+`.ivaldiignore` (and `.gitignore`) files in subdirectories apply to the
+paths below them, after the rules of the files above them, so the deeper
+file wins. Files inside a directory that is already excluded are not read. A path under an
 excluded directory cannot be re-included, so a whitelist like
 `/*` then `!/src/` keeps only `src/`. An anchored `*` stays within one path
 segment.
@@ -36,11 +44,15 @@ Always excluded regardless of `.ivaldiignore`:
 Dotfile handling is separate from `.ivaldiignore` patterns and often
 surprises users coming from git:
 
-- **Dotfiles are skipped by `gather .`** even when no ignore pattern
-  matches them. The skipped paths are reported on stderr so they are not
-  silently lost.
-- **Explicitly gathering a dotfile** (`ivaldi gather .editorconfig`)
-  prompts `y/N` per file. Confirmed paths are remembered in
+- **Dotfiles and dot-directories are skipped by `gather .`** even when no
+  ignore pattern matches them. An untracked dot-directory (`.idea/`,
+  `src/.cache/`) is skipped as a whole, not walked into. The skipped paths
+  are reported on stderr so they are not silently lost. Once anything under
+  a dot-directory is tracked (say `.github/` after an import or a
+  confirmation), it is walked like any other directory, so new files in it
+  are gathered without asking.
+- **Explicitly gathering a dotfile or dot-directory** (`ivaldi gather
+  .editorconfig`, `ivaldi gather .github`) prompts `y/N` per path. Confirmed paths are remembered in
   `.ivaldi/dotfile-allowlist`, so each dotfile is asked about only once.
 - **`ivaldi gather --allow-all`** confirms all pending dotfiles in one go.
 - **Security-blocked files cannot be staged at all.** `.env`, `.env.*`,
@@ -58,7 +70,15 @@ surprises users coming from git:
 - **Ignore rules and the dotfile gate only apply to untracked paths.** Once
   a dotfile (or anything else) is sealed, `status`, `gather .` and timeline
   switches treat it like any tracked file: edits show as modified, and it is
-  reported deleted only when it is really gone from disk.
+  reported deleted only when it is really gone from disk. To stop tracking
+  a sealed path that is now ignored, run `ivaldi discard --untrack <path>`
+  and seal: it leaves history but stays on disk.
+- **Naming an ignored file is refused.** `ivaldi gather debug.log` (or a
+  shell glob that expands to it) reports it as ignored instead of staging
+  it; `ivaldi gather --force debug.log` stages it anyway. Tracked files and
+  directory arguments are unaffected.
+- **A dotfile the rules exclude is settled.** It is not listed among the
+  hidden files `gather .` skipped.
 - **Symlinks are stored as links** (their target text), never followed, when
   gathered explicitly (`ivaldi gather link`). `gather .` still skips untracked
   symlinks; once tracked, a symlink is reported and re-gathered like any

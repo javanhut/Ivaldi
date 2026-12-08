@@ -366,7 +366,7 @@ where
         let cas = FileCas::new(ivaldi_dir.join("objects"))?;
         let store = FsStore::new(&cas);
         let file_count = if repo.get_timeline_head(&remote.branch)?.is_some() {
-            checkout_tree_to_workspace(&repo, &store, &remote.branch)?
+            checkout_tree_to_workspace(&repo, &store, &remote.branch, None)?
         } else {
             0
         };
@@ -780,13 +780,15 @@ fn checkout_tree_delta_to_workspace(
 /// Checkout the tip tree of a timeline to the workspace directory.
 ///
 /// Writes all files from the target tree, deletes workspace files that are
-/// no longer in the tree (respecting `.ivaldiignore`), and cleans up empty
+/// no longer in the tree (untracked ones only when the ignore rules let them
+/// through; anything `previous_head` tracked always), and cleans up empty
 /// parent directories left behind.  Returns the number of files in the
 /// target tree.
 fn checkout_tree_to_workspace(
     repo: &Repo,
     store: &FsStore<'_>,
     timeline: &str,
+    previous_head: Option<u64>,
 ) -> Result<usize, SyncError> {
     let head_idx = repo
         .get_timeline_head(timeline)?
@@ -826,8 +828,22 @@ fn checkout_tree_to_workspace(
         .collect::<Result<(), SyncError>>()?;
 
     // Delete workspace files that are no longer in the target tree
+    // Candidates are everything the ignore rules let through plus whatever
+    // the previous head tracked (dotfiles included), as for any checkout.
+    let mut previous = BTreeMap::new();
+    if let Some(leaf) = previous_head
+        .filter(|&idx| idx != crate::leaf::NO_PARENT)
+        .map(|idx| repo.get_leaf(idx))
+        .transpose()?
+        .flatten()
+    {
+        collect_tree_files(store, leaf.tree_root, "", &mut previous)?;
+    }
     let ignore_cache = ignore::load_pattern_cache(&repo.work_dir);
-    let current_files = scan_workspace_files(&repo.work_dir, "", &ignore_cache);
+    let ws = crate::workspace::Workspace::new(store.cas(), &repo.work_dir, &repo.ivaldi_dir);
+    let (current_files, _) = ws
+        .scan_tracked(&ignore_cache, &previous)
+        .map_err(|e| SyncError::Other(e.to_string()))?;
     let target_set: BTreeSet<&str> = files.keys().map(|s| s.as_str()).collect();
 
     for path in &current_files {
@@ -855,59 +871,6 @@ fn checkout_tree_to_workspace(
 
     let count = files.len();
     Ok(count)
-}
-
-/// Recursively scan workspace files, respecting ignore patterns and
-/// skipping the `.ivaldi/` directory.  Returns sorted relative paths.
-fn scan_workspace_files(
-    root: &Path,
-    prefix: &str,
-    ignore_cache: &ignore::PatternCache,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    scan_workspace_dir(root, prefix, ignore_cache, &mut out);
-    out.sort();
-    out
-}
-
-fn scan_workspace_dir(
-    dir: &Path,
-    prefix: &str,
-    ignore_cache: &ignore::PatternCache,
-    out: &mut Vec<String>,
-) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", prefix, name)
-        };
-
-        // Skip .ivaldi directory
-        if rel == ".ivaldi" || rel.starts_with(".ivaldi/") {
-            continue;
-        }
-
-        if ignore_cache.is_ignored(&rel) {
-            continue;
-        }
-
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-
-        if ft.is_dir() {
-            scan_workspace_dir(&entry.path(), &rel, ignore_cache, out);
-        } else if ft.is_file() {
-            out.push(rel);
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1101,7 +1064,7 @@ mod tests {
         let (repo, cas) = setup_checkout_repo(dir.path(), &files);
         let store = FsStore::new(&cas);
 
-        let count = checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        let count = checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert_eq!(count, 2);
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
@@ -1126,7 +1089,7 @@ mod tests {
         let store = FsStore::new(&cas);
 
         // Checkout first commit — all three files present
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert!(dir.path().join("c.txt").exists());
 
         // Second commit with only A, B (C removed)
@@ -1137,7 +1100,7 @@ mod tests {
         repo.commit(tree2, "test-author", "remove c").unwrap();
 
         // Checkout second commit — C should be deleted
-        let count = checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        let count = checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert_eq!(count, 2);
         assert!(dir.path().join("a.txt").exists());
         assert!(dir.path().join("b.txt").exists());
@@ -1145,6 +1108,29 @@ mod tests {
             !dir.path().join("c.txt").exists(),
             "c.txt should be deleted"
         );
+    }
+
+    #[test]
+    fn checkout_deletes_a_tracked_dotfile_but_keeps_untracked_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = BTreeMap::new();
+        files.insert("a.txt".into(), b"aaa".to_vec());
+        files.insert(".editorconfig".into(), b"root = true".to_vec());
+        let (mut repo, cas) = setup_checkout_repo(dir.path(), &files);
+        let store = FsStore::new(&cas);
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
+        let before = repo.get_timeline_head("main").unwrap();
+        fs::write(dir.path().join(".npmrc"), "token").unwrap();
+
+        files.remove(".editorconfig");
+        let tree2 = store.build_tree_from_map(&files).unwrap();
+        repo.commit(tree2, "test-author", "drop editorconfig")
+            .unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", before).unwrap();
+
+        assert!(!dir.path().join(".editorconfig").exists());
+        assert!(dir.path().join(".npmrc").exists(), "never tracked");
+        assert!(dir.path().join("a.txt").exists());
     }
 
     #[test]
@@ -1156,7 +1142,7 @@ mod tests {
         files.insert("doc.txt".into(), b"version 1".to_vec());
         let (mut repo, cas) = setup_checkout_repo(dir.path(), &files);
         let store = FsStore::new(&cas);
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("doc.txt")).unwrap(),
             "version 1"
@@ -1168,7 +1154,7 @@ mod tests {
         let tree2 = store.build_tree_from_map(&files2).unwrap();
         repo.commit(tree2, "test-author", "update doc").unwrap();
 
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("doc.txt")).unwrap(),
             "version 2"
@@ -1184,7 +1170,7 @@ mod tests {
         original.insert("old/deleted.txt".into(), b"gone".to_vec());
         let (mut repo, cas) = setup_checkout_repo(dir.path(), &original);
         let store = FsStore::new(&cas);
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
 
         let mut updated = BTreeMap::new();
         updated.insert("same.txt".into(), b"same".to_vec());
@@ -1233,7 +1219,7 @@ mod tests {
         // Re-write .ivaldiignore (forge may overwrite)
         fs::write(&ignore_path, "secret.key\n").unwrap();
 
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
 
         // Ignored file should still be there
         assert!(
@@ -1256,7 +1242,7 @@ mod tests {
         files.insert("sub/deep.txt".into(), b"deep file".to_vec());
         let (mut repo, cas) = setup_checkout_repo(dir.path(), &files);
         let store = FsStore::new(&cas);
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert!(dir.path().join("sub/deep.txt").exists());
 
         // Second commit without the subdirectory file
@@ -1266,7 +1252,7 @@ mod tests {
         repo.commit(tree2, "test-author", "remove sub/deep.txt")
             .unwrap();
 
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert!(!dir.path().join("sub/deep.txt").exists());
         assert!(
             !dir.path().join("sub").exists(),

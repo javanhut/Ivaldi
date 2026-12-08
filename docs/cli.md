@@ -7,7 +7,7 @@ Command-line interface for Ivaldi VCS, built with `clap`.
 | Command | Alias | Description |
 |---------|-------|-------------|
 | `forge` | | Initialize repository |
-| `gather [files] [-p]` | | Stage files for next seal (`-p`/`--patch` picks hunks interactively) |
+| `gather [files] [-p] [-f]` | | Stage files for next seal (`-p`/`--patch` picks hunks interactively; named files the ignore rules exclude are refused unless `-f`/`--force`) |
 | `seal "msg"` | | Create sealed commit |
 | `reseal [msg]` | | Redo the most recent seal — folds in staged changes and/or a new message |
 | `status [--json]` | | Show repository status |
@@ -15,7 +15,7 @@ Command-line interface for Ivaldi VCS, built with `clap`.
 | `log [--format short\|medium\|full\|json]` | | View commit history |
 | `whodidit <file> [--summary]` | `wdi` | Line-by-line seal attribution |
 | `diff` | | Compare changes |
-| `discard [files]` | | Remove files from the gathered set (none = everything) |
+| `discard [files] [--untrack]` | | Remove files from the gathered set (none = everything); `--untrack` stops tracking sealed paths at the next seal and leaves them on disk |
 | `reverse --all` | | Throw away all uncommitted changes, restore from last seal (undo with `oops`) |
 | `oops [id] [--list]` | | Undo the last command that rewrote the working directory (fuse, sync, reverse, rewind): files, gathered set and timeline head. Run again to redo. See [snapshot.md](snapshot.md) |
 | `rewind <seal> [--discard]` | | Move the timeline head back to an earlier seal (`--discard` also rewrites files) |

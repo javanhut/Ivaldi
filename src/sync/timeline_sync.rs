@@ -222,6 +222,7 @@ pub fn sync_timeline(
             repo_name,
             timeline,
             common_ancestor_idx,
+            local_head_idx,
             remote_commits,
             force,
         );
@@ -504,6 +505,7 @@ fn sync_fast_forward(
     repo_name: &str,
     timeline: &str,
     common_ancestor_idx: Option<u64>,
+    previous_head: Option<u64>,
     remote_commits: Vec<CommitInfo>,
     force: bool,
 ) -> Result<SyncResult, SyncError> {
@@ -519,7 +521,7 @@ fn sync_fast_forward(
 
     // Update workspace files
     if force {
-        checkout_tree_to_workspace(repo, &store, timeline)?;
+        checkout_tree_to_workspace(repo, &store, timeline, previous_head)?;
     } else {
         super::checkout_tree_delta_to_workspace(
             repo, &store, timeline, &added, &modified, &deleted,
@@ -750,7 +752,7 @@ fn sync_diverged(
     crate::failpoint::fail_point("sync.after_fuse_commit");
 
     // Update workspace
-    checkout_tree_to_workspace(repo, &store, timeline)?;
+    checkout_tree_to_workspace(repo, &store, timeline, Some(our_head))?;
 
     // The next sync recognizes the remote tip through the imported seal that
     // carries its Git identity, which is the fuse seal's merge parent.
@@ -807,7 +809,7 @@ fn recover_interrupted_sync(repo: &mut Repo) -> Result<(), SyncError> {
         map_remote_tip_to_imported_leaf(repo, &journal.remote_tip_sha, remote_head)?;
         let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
         let store = FsStore::new(&cas);
-        checkout_tree_to_workspace(repo, &store, &journal.timeline)?;
+        checkout_tree_to_workspace(repo, &store, &journal.timeline, Some(journal.local_head))?;
     }
     cleanup_temp_timeline(repo, &journal.temp_timeline);
     fs::remove_file(&path)?;
@@ -1124,7 +1126,7 @@ mod tests {
         let head = repo.get_timeline_head("main").unwrap();
 
         // Make the workspace match HEAD, then it must pass.
-        checkout_tree_to_workspace(&repo, &store, "main").unwrap();
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
         assert!(ensure_workspace_clean(&repo, head).is_ok());
 
         // An uncommitted edit must block sync, naming the file.

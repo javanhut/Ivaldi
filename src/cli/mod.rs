@@ -415,6 +415,10 @@ pub struct GatherArgs {
     #[arg(long)]
     pub allow_all: bool,
 
+    /// Stage named files even if ignore rules exclude them
+    #[arg(short, long)]
+    pub force: bool,
+
     /// Interactively choose which hunks of each changed file to stage
     #[arg(short = 'p', long, conflicts_with = "allow_all")]
     pub patch: bool,
@@ -575,6 +579,11 @@ pub struct DiscardArgs {
     /// Files to remove from the gathered set (none = everything)
     #[arg(num_args = 0..)]
     pub files: Vec<String>,
+
+    /// Stop tracking these sealed paths (directories included) at the next
+    /// seal, leaving them on disk
+    #[arg(long, requires = "files")]
+    pub untrack: bool,
 }
 
 #[derive(clap::Args, Debug)]

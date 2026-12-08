@@ -95,8 +95,17 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
         // Scan first (under a spinner) so we know how many files are about to
         // be hashed; the same listing also drives deletion detection below.
         let scan_spinner = (!quiet).then(|| crate::progress::spinner("Scanning workspace..."));
+        // A path staged for deletion (`discard --untrack`) is no longer
+        // forced into the listing; the ignore rules decide whether it
+        // comes back.
+        let still_tracked: std::collections::BTreeMap<String, crate::hash::B3Hash> =
+            parent_tree_files
+                .iter()
+                .filter(|(path, _)| !ws.staging.is_staged_for_deletion(path))
+                .map(|(path, &hash)| (path.clone(), hash))
+                .collect();
         let (files, dotfiles) = ws
-            .scan_tracked(&ignore_cache, &parent_tree_files)
+            .scan_tracked(&ignore_cache, &still_tracked)
             .map_err(|e| e.to_string())?;
         let on_disk: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
         if let Some(sp) = scan_spinner {
@@ -140,16 +149,35 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
 
         if !quiet && !result.needs_confirmation.is_empty() {
             eprintln!(
-                "Skipped {} hidden (dot) file(s):",
+                "Skipped {} hidden (dot) path(s):",
                 result.needs_confirmation.len()
             );
             for dotfile in &result.needs_confirmation {
                 eprintln!("  {}", dotfile);
             }
-            eprintln!("  Use 'ivaldi gather <file>' to stage specific dotfiles");
+            eprintln!("  Use 'ivaldi gather <path>' to stage specific dotfiles or dot-directories");
         }
     } else {
-        let refs: Vec<&str> = args.files.iter().map(|s| s.as_str()).collect();
+        // Named files the ignore rules exclude are refused unless forced or
+        // already tracked, so a shell glob (`gather *`) can't sneak them in.
+        // Directories expand through the rules on their own.
+        let (ignored, refs): (Vec<&str>, Vec<&str>) =
+            args.files.iter().map(String::as_str).partition(|path| {
+                !args.force
+                    && !parent_tree_files.contains_key(*path)
+                    && !ctx.work_dir.join(path).is_dir()
+                    && ignore_cache.rules_exclude(path, false)
+            });
+        if !ignored.is_empty() {
+            eprintln!("The following paths are excluded by ignore rules:");
+            for path in &ignored {
+                eprintln!("  {}", path);
+            }
+            eprintln!("  Use 'ivaldi gather --force <file>' to stage them anyway");
+            if refs.is_empty() {
+                return Err("nothing gathered: every named path is ignored".to_string());
+            }
+        }
         let bar = (!quiet && refs.len() > 1)
             .then(|| crate::progress::file_bar(refs.len() as u64, "Gathering"));
         let result = ws
@@ -222,7 +250,7 @@ pub(super) fn cmd_gather(mut args: GatherArgs, quiet: bool) -> Result<(), String
             } else {
                 for dotfile in &result.needs_confirmation {
                     eprint!(
-                        "WARNING: '{}' is a hidden (dot) file — stage it? [y/N]: ",
+                        "WARNING: '{}' is a hidden (dot) path — stage it? [y/N]: ",
                         dotfile
                     );
                     std::io::stderr().flush().map_err(|e| e.to_string())?;
@@ -375,9 +403,12 @@ pub(super) fn run_patch_session(
 
     // Candidates: files on disk that differ from the parent tree. Dotfiles
     // keep their dedicated confirmation flow — not part of --patch.
+    // Against the parent tree, so tracked files under dot-directories stay
+    // candidates while untracked dot-directories keep their own flow.
     let candidates: Vec<String> = ws
-        .scan(ignore_cache)
+        .scan_tracked(ignore_cache, parent_tree_files)
         .map_err(|e| e.to_string())?
+        .0
         .into_iter()
         .filter(|path| {
             let basename = path.rsplit('/').next().unwrap_or(path);

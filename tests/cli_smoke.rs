@@ -1153,3 +1153,41 @@ fn fuse_carry_keeps_the_fused_exec_bit() {
         "the uncommitted edit came through"
     );
 }
+
+#[test]
+fn named_ignored_files_are_refused_unless_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    forge_with_identity(dir.path());
+    std::fs::write(dir.path().join(".ivaldiignore"), "*.log\n").unwrap();
+    std::fs::write(dir.path().join("debug.log"), "x").unwrap();
+
+    let refused = ivaldi(dir.path(), &["gather", "debug.log"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("debug.log"));
+
+    let forced = ivaldi_ok(dir.path(), &["gather", "--force", "debug.log"]);
+    assert!(String::from_utf8_lossy(&forced.stdout).contains("added:    debug.log"));
+}
+
+#[test]
+fn untrack_drops_a_sealed_path_and_keeps_it_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    forge_with_identity(dir.path());
+    std::fs::write(dir.path().join("keep.txt"), "k").unwrap();
+    std::fs::write(dir.path().join("cache.tmp"), "c").unwrap();
+    seal_all(dir.path(), "one");
+
+    ivaldi_ok(dir.path(), &["exclude", "*.tmp"]);
+    ivaldi_ok(dir.path(), &["discard", "--untrack", "cache.tmp"]);
+    // A bulk gather must not bring it back: the rules now exclude it.
+    seal_all(dir.path(), "untrack");
+
+    assert!(dir.path().join("cache.tmp").is_file());
+    std::fs::write(dir.path().join("cache.tmp"), "changed").unwrap();
+    let status = ivaldi_ok(dir.path(), &["status"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(!status.contains("cache.tmp"), "{status}");
+
+    let missing = ivaldi(dir.path(), &["discard", "--untrack", "nope.txt"]);
+    assert!(!missing.status.success());
+}

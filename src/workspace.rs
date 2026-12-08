@@ -59,6 +59,15 @@ pub fn normalize_rel_path(path: &str) -> String {
     }
 }
 
+/// Whether `tracked` holds any path below directory `dir`.
+fn tracks_anything_under(tracked: &BTreeMap<String, B3Hash>, dir: &str) -> bool {
+    let prefix = format!("{dir}/");
+    tracked
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(path, _)| path.starts_with(&prefix))
+}
+
 /// The staging area tracks files gathered for the next seal.
 ///
 /// A staged change is either an addition/modification (a `path → blob hash`
@@ -545,13 +554,29 @@ impl<'a> Workspace<'a> {
     }
 
     /// One directory walk supplies gather candidates and hidden-file reporting.
+    /// Nothing counts as tracked, so every dot-directory awaits confirmation.
     pub fn scan_with_dotfiles(
         &self,
         ignore: &PatternCache,
     ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+        self.walk(ignore, &BTreeMap::new())
+    }
+
+    fn walk(
+        &self,
+        ignore: &PatternCache,
+        tracked: &BTreeMap<String, B3Hash>,
+    ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
         let mut files = Vec::new();
         let mut dotfiles = Vec::new();
-        self.scan_dir(&self.work_dir, "", ignore, &mut files, &mut dotfiles)?;
+        self.scan_dir(
+            &self.work_dir,
+            "",
+            ignore,
+            tracked,
+            &mut files,
+            &mut dotfiles,
+        )?;
         files.sort();
         dotfiles.sort();
         Ok((files, dotfiles))
@@ -569,7 +594,7 @@ impl<'a> Workspace<'a> {
         ignore: &PatternCache,
         tracked: &BTreeMap<String, B3Hash>,
     ) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
-        let (files, mut dotfiles) = self.scan_with_dotfiles(ignore)?;
+        let (files, mut dotfiles) = self.walk(ignore, tracked)?;
         let mut all: BTreeSet<String> = files.into_iter().collect();
         for path in tracked.keys() {
             // Only something status can hash without blocking (a FIFO would)
@@ -590,6 +615,7 @@ impl<'a> Workspace<'a> {
         dir: &Path,
         prefix: &str,
         ignore: &PatternCache,
+        tracked: &BTreeMap<String, B3Hash>,
         files: &mut Vec<String>,
         dotfiles: &mut Vec<String>,
     ) -> Result<(), WorkspaceError> {
@@ -618,16 +644,26 @@ impl<'a> Workspace<'a> {
                 if ignore.is_walked_dir_ignored(&rel_path) {
                     continue;
                 }
-                self.scan_dir(&entry.path(), &rel_path, ignore, files, dotfiles)?;
+                // An untracked dot-directory awaits confirmation as a whole,
+                // like a dotfile; once anything under it is tracked it is
+                // walked like any other directory.
+                if name.starts_with('.') && !tracks_anything_under(tracked, &rel_path) {
+                    dotfiles.push(rel_path);
+                    continue;
+                }
+                self.scan_dir(&entry.path(), &rel_path, ignore, tracked, files, dotfiles)?;
             } else if file_type.is_file() {
                 // ponytail: untracked symlinks stay out of the walk (gather .
                 // skips them, switches leave them alone) because shelves and
                 // snapshots can't yet record a change as a link. Tracked
                 // ones join through `scan_tracked`; first-class untracked
                 // links need a link kind in `shelf::WorkspaceChange`.
+                // A dotfile the ignore rules exclude is settled: don't
+                // offer it for confirmation.
                 if name.starts_with('.')
                     && name != ".ivaldiignore"
                     && !crate::ignore::is_security_blocked(&rel_path)
+                    && !ignore.rules_exclude(&rel_path, false)
                 {
                     dotfiles.push(rel_path.clone());
                 }
@@ -731,7 +767,7 @@ impl<'a> Workspace<'a> {
             if metadata.is_dir() {
                 let cache = &*ignore
                     .get_or_insert_with(|| crate::ignore::load_pattern_cache(&self.work_dir));
-                for rel in self.expand_dir(path, cache)? {
+                for rel in self.expand_dir(path, cache, tracked)? {
                     if self.skipped.covers(&rel) {
                         continue;
                     }
@@ -760,6 +796,7 @@ impl<'a> Workspace<'a> {
         &self,
         rel_dir: &str,
         cache: &PatternCache,
+        tracked: &BTreeMap<String, B3Hash>,
     ) -> Result<Vec<String>, WorkspaceError> {
         let rel_dir = rel_dir.trim_end_matches('/');
         if cache.is_dir_ignored(rel_dir) {
@@ -770,6 +807,7 @@ impl<'a> Workspace<'a> {
             &self.work_dir.join(rel_dir),
             rel_dir,
             cache,
+            tracked,
             &mut files,
             &mut Vec::new(),
         )?;
@@ -884,7 +922,7 @@ impl<'a> Workspace<'a> {
             if metadata.is_dir() {
                 let cache = &*ignore
                     .get_or_insert_with(|| crate::ignore::load_pattern_cache(&self.work_dir));
-                for rel in self.expand_dir(path, cache)? {
+                for rel in self.expand_dir(path, cache, &BTreeMap::new())? {
                     if self.skipped.covers(&rel) {
                         continue;
                     }
@@ -3229,6 +3267,51 @@ mod tests {
         assert!(dotfiles.contains(&".editorconfig".to_string()));
         assert!(!dotfiles.contains(&"normal.txt".to_string()));
         assert!(!dotfiles.contains(&".ivaldiignore".to_string()));
+    }
+
+    #[test]
+    fn untracked_dot_directories_await_confirmation_tracked_ones_are_walked() {
+        let (dir, cas) = setup_workspace();
+        fs::create_dir_all(dir.path().join(".idea")).unwrap();
+        fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        fs::create_dir_all(dir.path().join("src/.cache")).unwrap();
+        fs::write(dir.path().join(".idea/workspace.xml"), "x").unwrap();
+        fs::write(dir.path().join(".github/workflows/ci.yml"), "ci").unwrap();
+        fs::write(dir.path().join(".github/workflows/new.yml"), "new").unwrap();
+        fs::write(dir.path().join("src/.cache/blob"), "b").unwrap();
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let ignore = PatternCache::new(&[]);
+        let tracked = BTreeMap::from([(
+            ".github/workflows/ci.yml".to_string(),
+            B3Hash::from_bytes([1; 32]),
+        )]);
+        let (files, dotfiles) = ws.scan_tracked(&ignore, &tracked).unwrap();
+
+        assert_eq!(
+            files,
+            [
+                ".github/workflows/ci.yml",
+                ".github/workflows/new.yml",
+                "src/main.rs"
+            ]
+        );
+        assert_eq!(dotfiles, [".idea", "src/.cache"]);
+    }
+
+    #[test]
+    fn find_dotfiles_skips_dotfiles_the_rules_exclude() {
+        let (dir, cas) = setup_workspace();
+        fs::write(dir.path().join(".DS_Store"), "x").unwrap();
+        fs::write(dir.path().join(".prettierrc"), "{}").unwrap();
+
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        let dotfiles = ws
+            .find_dotfiles(&PatternCache::new(&[".DS_Store"]))
+            .unwrap();
+
+        assert_eq!(dotfiles, [".prettierrc"]);
     }
 
     #[test]
