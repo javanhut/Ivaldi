@@ -1383,6 +1383,7 @@ mod tests {
     }
 
     /// [`diverged_repo`] without the local seal: the remote is simply ahead.
+    #[cfg(unix)]
     fn fast_forward_repo() -> (tempfile::TempDir, Repo) {
         use crate::fsmerkle::{Entry, MODE_FILE, NodeKind};
         let dir = tempfile::tempdir().unwrap();
@@ -1416,6 +1417,7 @@ mod tests {
     /// Make the working directory unwritable so a checkout into it fails, as
     /// one did over files a `sudo` run had left owned by root. `None` when
     /// running as root, which no permission stops.
+    #[cfg(unix)]
     fn lock_work_dir(dir: &std::path::Path) -> Option<()> {
         use std::os::unix::fs::PermissionsExt;
         if rustix::process::geteuid().is_root() {
@@ -1425,6 +1427,7 @@ mod tests {
         Some(())
     }
 
+    #[cfg(unix)]
     fn unlock_work_dir(dir: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
