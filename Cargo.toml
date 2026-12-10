@@ -37,7 +37,7 @@ sha1 = "0.10"
 snow = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "std"] }
+rustix = { version = "1", features = ["fs", "process", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

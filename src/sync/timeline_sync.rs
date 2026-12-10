@@ -17,11 +17,78 @@ use crate::resolve::Collisions;
 
 use super::import::import_commit_history_into;
 use super::{
-    SyncError, checkout_tree_to_workspace, compute_file_changes, compute_workspace_delta,
-    get_tree_files,
+    SyncError, checkout_tree_delta_to_workspace, checkout_tree_to_workspace, compute_file_changes,
+    compute_workspace_delta, get_tree_files,
 };
 
 const SYNC_JOURNAL: &str = "sync-journal.json";
+
+/// `.ivaldi/sync-checkout.json`: a fast-forward sync has moved the timeline
+/// onto the incoming seals but the working directory has not caught up yet.
+/// Written before the head moves, removed once the files match it. While it
+/// exists the working tree is mid-transition — `status` would report the
+/// incoming changes reversed — so other mutations are refused until
+/// `ivaldi sync` finishes the checkout or `ivaldi oops` undoes the sync.
+pub(crate) const SYNC_CHECKOUT: &str = "sync-checkout.json";
+pub(crate) const SYNC_CHECKOUT_PENDING: &str =
+    "a sync checkout is incomplete. Run 'ivaldi sync' to finish it, or 'ivaldi oops' to undo it.";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CheckoutJournal {
+    timeline: String,
+    pub(crate) snapshot_id: u64,
+    previous_head: Option<u64>,
+    remote_tip: String,
+    force: bool,
+    undo: Option<CheckoutUndo>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckoutUndo {
+    redo_head: Option<u64>,
+}
+
+impl CheckoutJournal {
+    pub(crate) fn load(repo: &Repo) -> Result<Option<Self>, SyncError> {
+        let path = repo.ivaldi_dir.join(SYNC_CHECKOUT);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let journal: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| SyncError::Other(format!("corrupt sync checkout journal: {e}")))?;
+        if repo.current_timeline()? != journal.timeline {
+            return Err(SyncError::Other(format!(
+                "the interrupted sync belongs to timeline '{}'",
+                journal.timeline
+            )));
+        }
+        Ok(Some(journal))
+    }
+
+    fn save(&self, repo: &Repo) -> Result<(), SyncError> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| SyncError::Other(format!("cannot encode sync checkout journal: {e}")))?;
+        atomic_write(&repo.ivaldi_dir.join(SYNC_CHECKOUT), &bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear(repo: &Repo) -> Result<(), SyncError> {
+        fs::remove_file(repo.ivaldi_dir.join(SYNC_CHECKOUT))?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_undo(&mut self, repo: &Repo) -> Result<Option<u64>, SyncError> {
+        if let Some(undo) = &self.undo {
+            return Ok(undo.redo_head);
+        }
+        let redo_head = repo.get_timeline_head(&self.timeline)?;
+        self.undo = Some(CheckoutUndo { redo_head });
+        self.save(repo)?;
+        Ok(redo_head)
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SyncJournal {
@@ -75,7 +142,15 @@ pub fn sync_timeline(
     force: bool,
     collisions: Collisions<'_>,
 ) -> Result<SyncResult, SyncError> {
+    if repo.current_timeline()? != timeline {
+        return Err(SyncError::Other(format!(
+            "switch to timeline '{timeline}' before syncing it"
+        )));
+    }
     recover_interrupted_sync(repo)?;
+    if finish_interrupted_checkout(repo)? {
+        return Ok(up_to_date_result());
+    }
     let mut hash_mapping = HashMapping::new(&repo.ivaldi_dir);
 
     // Probe only the tip first. The common up-to-date case should be one
@@ -200,32 +275,23 @@ pub fn sync_timeline(
     // Sync moves the head and rewrites the working directory. Record both so
     // `ivaldi oops` can take the whole sync back — and, under --force, so the
     // uncommitted work being overwritten is recoverable rather than gone.
-    let snapshot = if repo.current_timeline().ok().as_deref() == Some(timeline) {
-        Some(
-            crate::snapshot::take(repo, &repo.cas, "sync")
-                .map_err(|e| SyncError::Other(e.to_string()))?,
-        )
-    } else {
-        None
-    };
+    let snapshot = crate::snapshot::take(repo, &repo.cas, "sync")
+        .map_err(|e| SyncError::Other(e.to_string()))?;
+
+    if new_local_count == 0 {
+        let journal = CheckoutJournal {
+            timeline: timeline.to_string(),
+            snapshot_id: snapshot,
+            previous_head: local_head_idx,
+            remote_tip: remote_tip_sha,
+            force,
+            undo: None,
+        };
+        return sync_fast_forward(client, repo, owner, repo_name, journal, remote_commits);
+    }
 
     if force {
         discard_staged_changes(repo)?;
-    }
-
-    // Classify: fast-forward or diverged
-    if new_local_count == 0 {
-        return sync_fast_forward(
-            client,
-            repo,
-            owner,
-            repo_name,
-            timeline,
-            common_ancestor_idx,
-            local_head_idx,
-            remote_commits,
-            force,
-        );
     }
 
     let result = sync_diverged(
@@ -242,12 +308,11 @@ pub fn sync_timeline(
     // A sync that backed out integrated nothing, so there is nothing for
     // `oops` to undo — and a snapshot of it would sit in front of the one the
     // user actually wants.
-    if let (
-        Err(SyncError::Cancelled | SyncError::Collisions(_) | SyncError::Parked { .. }),
-        Some(id),
-    ) = (&result, snapshot)
-    {
-        let _ = crate::snapshot::SnapshotManager::new(&repo.ivaldi_dir).remove(id);
+    if matches!(
+        result,
+        Err(SyncError::Cancelled | SyncError::Collisions(_) | SyncError::Parked { .. })
+    ) {
+        let _ = crate::snapshot::SnapshotManager::new(&repo.ivaldi_dir).remove(snapshot);
     }
     result
 }
@@ -496,37 +561,31 @@ fn count_new_local_commits(
     }
 }
 
-/// Sync fast-forward path: import remote commits and advance the workspace.
-#[allow(clippy::too_many_arguments)]
+/// Journal the original head and checkout policy before import can advance
+/// the timeline or a forced sync clears staging.
 fn sync_fast_forward(
     client: &GitHubClient,
     repo: &mut Repo,
     owner: &str,
     repo_name: &str,
-    timeline: &str,
-    common_ancestor_idx: Option<u64>,
-    previous_head: Option<u64>,
+    journal: CheckoutJournal,
     remote_commits: Vec<CommitInfo>,
-    force: bool,
 ) -> Result<SyncResult, SyncError> {
-    let _import =
-        import_commit_history_into(client, repo, owner, repo_name, timeline, remote_commits)?;
-
-    // Compute file changes for the result
-    let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
-    let store = FsStore::new(&cas);
-
-    let (added, modified, deleted) =
-        compute_workspace_delta(repo, &store, timeline, common_ancestor_idx)?;
-
-    // Update workspace files
-    if force {
-        checkout_tree_to_workspace(repo, &store, timeline, previous_head)?;
-    } else {
-        super::checkout_tree_delta_to_workspace(
-            repo, &store, timeline, &added, &modified, &deleted,
+    journal.save(repo)?;
+    let update = (|| {
+        import_commit_history_into(
+            client,
+            repo,
+            owner,
+            repo_name,
+            &journal.timeline,
+            remote_commits,
         )?;
-    }
+        crate::failpoint::fail_point("sync.ff_after_import");
+        apply_sync_checkout(repo, &journal)
+    })();
+    let (added, modified, deleted) = update.map_err(checkout_retry_error)?;
+    CheckoutJournal::clear(repo)?;
 
     Ok(SyncResult {
         added,
@@ -537,6 +596,30 @@ fn sync_fast_forward(
         was_fused: false,
         conflicts: vec![],
     })
+}
+
+fn apply_sync_checkout(
+    repo: &Repo,
+    journal: &CheckoutJournal,
+) -> Result<super::WorkspaceDelta, SyncError> {
+    let store = FsStore::new(&repo.cas);
+    let timeline = &journal.timeline;
+    let (added, modified, deleted) =
+        compute_workspace_delta(repo, &store, timeline, journal.previous_head)?;
+    if journal.force {
+        checkout_tree_to_workspace(repo, &store, timeline, journal.previous_head)?;
+        discard_staged_changes(repo)?;
+    } else if !(added.is_empty() && modified.is_empty() && deleted.is_empty()) {
+        checkout_tree_delta_to_workspace(repo, &store, timeline, &added, &modified, &deleted)?;
+    }
+    Ok((added, modified, deleted))
+}
+
+fn checkout_retry_error(error: SyncError) -> SyncError {
+    SyncError::Other(format!(
+        "sync stopped before the working directory could be updated:\n  {error}\n\n\
+         Fix the cause and run 'ivaldi sync' again to finish, or 'ivaldi oops' to undo the sync."
+    ))
 }
 
 /// Sync diverged path: import remote commits into a temp timeline, three-way
@@ -814,6 +897,33 @@ fn recover_interrupted_sync(repo: &mut Repo) -> Result<(), SyncError> {
     cleanup_temp_timeline(repo, &journal.temp_timeline);
     fs::remove_file(&path)?;
     Ok(())
+}
+
+/// Complete the local checkout before contacting the remote. If import
+/// stopped at an intermediate seal, the next sync still checks for arrivals.
+pub(crate) fn finish_interrupted_checkout(repo: &Repo) -> Result<bool, SyncError> {
+    let Some(journal) = CheckoutJournal::load(repo)? else {
+        return Ok(false);
+    };
+    if journal.undo.is_some() {
+        return Err(SyncError::Other(
+            "an undo of the interrupted sync is in progress; run 'ivaldi oops' again".into(),
+        ));
+    }
+    let Some(head) = repo.get_timeline_head(&journal.timeline)? else {
+        CheckoutJournal::clear(repo)?;
+        return Ok(false);
+    };
+    let leaf = repo
+        .get_leaf(head)?
+        .ok_or_else(|| SyncError::Other(format!("leaf {head} not found")))?;
+    let reached_tip = leaf.meta.get("git.sha1") == Some(&journal.remote_tip)
+        || HashMapping::new(&repo.ivaldi_dir).get_blake3(&journal.remote_tip) == Some(leaf.hash());
+    if Some(head) != journal.previous_head || reached_tip {
+        apply_sync_checkout(repo, &journal).map_err(checkout_retry_error)?;
+    }
+    CheckoutJournal::clear(repo)?;
+    Ok(reached_tip)
 }
 
 fn write_sync_journal(repo: &Repo, journal: &SyncJournal) -> Result<(), SyncError> {
@@ -1269,6 +1379,119 @@ mod tests {
     /// Run one sync of `main` against a mock GitHub serving the remote side
     /// of [`diverged_repo`].
     fn sync_diverged_against_mock(repo: &mut Repo) -> SyncResult {
+        sync_against_mock(repo).unwrap()
+    }
+
+    /// [`diverged_repo`] without the local seal: the remote is simply ahead.
+    fn fast_forward_repo() -> (tempfile::TempDir, Repo) {
+        use crate::fsmerkle::{Entry, MODE_FILE, NodeKind};
+        let dir = tempfile::tempdir().unwrap();
+        crate::forge::forge(dir.path()).unwrap();
+        let mut repo = Repo::open(dir.path()).unwrap();
+        let cas = FileCas::new(dir.path().join(".ivaldi/objects")).unwrap();
+        let store = FsStore::new(&cas);
+        let (base_blob, _) = store.put_blob(b"base\n").unwrap();
+        let base_tree = store
+            .put_tree(vec![Entry {
+                name: "base.txt".into(),
+                mode: MODE_FILE,
+                kind: NodeKind::Blob,
+                hash: base_blob,
+            }])
+            .unwrap();
+        let mut base_leaf = Leaf::new(base_tree, "main", "Remote <r@example.com>", 1, "base");
+        base_leaf
+            .meta
+            .insert("git.sha1".into(), DIVERGED_BASE_COMMIT.into());
+        cas.flush().unwrap();
+        let base = repo.commit_raw(base_leaf, "main").unwrap();
+        let mut mapping = HashMapping::new(&repo.ivaldi_dir);
+        mapping.insert(DIVERGED_BASE_COMMIT, base.hash);
+        mapping.insert(DIVERGED_BASE_BLOB, base_blob);
+        mapping.save().unwrap();
+        std::fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+        (dir, repo)
+    }
+
+    /// Make the working directory unwritable so a checkout into it fails, as
+    /// one did over files a `sudo` run had left owned by root. `None` when
+    /// running as root, which no permission stops.
+    fn lock_work_dir(dir: &std::path::Path) -> Option<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return None;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        Some(())
+    }
+
+    fn unlock_work_dir(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A fast-forward whose file updates fail has already moved the head.
+    /// It must say so and leave a journal, and the next sync must bring the
+    /// files up to the head — not report "up to date" over a working tree
+    /// that still holds the old seal.
+    #[cfg(unix)]
+    #[test]
+    fn failed_fast_forward_checkout_is_finished_by_the_next_sync() {
+        let (dir, mut repo) = fast_forward_repo();
+        if lock_work_dir(dir.path()).is_none() {
+            return;
+        }
+        let err = sync_against_mock(&mut repo).unwrap_err().to_string();
+        unlock_work_dir(dir.path());
+
+        assert!(
+            err.contains("remote.txt"),
+            "error must name the file: {err}"
+        );
+        assert!(err.contains("run 'ivaldi sync' again"), "{err}");
+        assert!(repo.ivaldi_dir.join(SYNC_CHECKOUT).exists());
+        assert!(!dir.path().join("remote.txt").exists());
+
+        let again = sync_against_mock(&mut repo).unwrap();
+        assert!(again.no_changes);
+        assert_eq!(
+            fs::read(dir.path().join("remote.txt")).unwrap(),
+            b"remote\n"
+        );
+        assert!(!repo.ivaldi_dir.join(SYNC_CHECKOUT).exists());
+        let head = repo.get_timeline_head("main").unwrap();
+        assert!(ensure_workspace_clean(&repo, head).is_ok());
+    }
+
+    /// `oops` after such a failure puts head and files back together, which
+    /// leaves the sync nothing to finish.
+    #[cfg(unix)]
+    #[test]
+    fn oops_after_a_failed_fast_forward_checkout_clears_its_journal() {
+        let (dir, mut repo) = fast_forward_repo();
+        let before = repo.get_timeline_head("main").unwrap();
+        if lock_work_dir(dir.path()).is_none() {
+            return;
+        }
+        sync_against_mock(&mut repo).unwrap_err();
+        unlock_work_dir(dir.path());
+
+        let snapshot = crate::snapshot::SnapshotManager::new(&repo.ivaldi_dir)
+            .latest()
+            .unwrap()
+            .unwrap();
+        let mut journal = CheckoutJournal::load(&repo).unwrap().unwrap();
+        assert_eq!(journal.snapshot_id, snapshot.id);
+        journal.begin_undo(&repo).unwrap();
+        crate::snapshot::restore(&repo, &repo.cas, &snapshot).unwrap();
+        CheckoutJournal::clear(&repo).unwrap();
+
+        assert_eq!(repo.get_timeline_head("main").unwrap(), before);
+        assert!(!repo.ivaldi_dir.join(SYNC_CHECKOUT).exists());
+        assert!(ensure_workspace_clean(&repo, before).is_ok());
+    }
+
+    fn sync_against_mock(repo: &mut Repo) -> Result<SyncResult, SyncError> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1323,7 +1546,7 @@ mod tests {
         );
         done.store(true, Ordering::Release);
         server.join().unwrap();
-        result.unwrap()
+        result
     }
 
     fn plan_push_over_remote_tip(repo: &Repo) -> crate::git_remote::PushPlan {

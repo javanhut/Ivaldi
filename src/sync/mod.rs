@@ -20,6 +20,7 @@ use crate::portal::{Portal, Transport};
 use crate::remote::{HashMapping, RemoteBranch};
 use crate::repo::Repo;
 use crate::ssh_transport::SshClient;
+use crate::workspace::{Workspace, remove_worktree_file};
 
 mod import;
 mod relocate;
@@ -27,6 +28,9 @@ mod timeline_sync;
 
 pub use import::{ImportResult, import_full_history, parse_iso8601_to_unix};
 pub use relocate::{PortalRelocation, refresh_portal};
+pub(crate) use timeline_sync::{
+    CheckoutJournal, SYNC_CHECKOUT, SYNC_CHECKOUT_PENDING, finish_interrupted_checkout,
+};
 pub use timeline_sync::{SyncResult, sync_timeline};
 
 pub use crate::resolve::Collisions;
@@ -667,26 +671,24 @@ fn compute_workspace_delta(
     timeline: &str,
     ancestor_idx: Option<u64>,
 ) -> Result<WorkspaceDelta, SyncError> {
-    let old_files = if let Some(idx) = ancestor_idx {
-        get_tree_files(repo, store, idx)?
-    } else {
-        BTreeMap::new()
-    };
-
-    let new_head = repo.get_timeline_head(timeline)?;
-    let new_files = if let Some(idx) = new_head {
-        get_tree_files(repo, store, idx)?
-    } else {
-        BTreeMap::new()
-    };
-
+    let old_files = store.tree_blobs(seal_tree(repo, ancestor_idx)?)?;
+    let new_files = store.tree_blobs(seal_tree(repo, repo.get_timeline_head(timeline)?)?)?;
     Ok(compute_file_changes(&old_files, &new_files))
 }
 
+fn seal_tree(repo: &Repo, head: Option<u64>) -> Result<Option<B3Hash>, SyncError> {
+    head.map(|idx| {
+        repo.get_leaf(idx)?
+            .map(|leaf| leaf.tree_root)
+            .ok_or_else(|| SyncError::Other(format!("leaf {idx} not found")))
+    })
+    .transpose()
+}
+
 /// Compute added/modified/deleted file lists between two file sets.
-fn compute_file_changes(
-    old: &BTreeMap<String, B3Hash>,
-    new: &BTreeMap<String, B3Hash>,
+fn compute_file_changes<T: PartialEq>(
+    old: &BTreeMap<String, T>,
+    new: &BTreeMap<String, T>,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut added = Vec::new();
     let mut modified = Vec::new();
@@ -728,153 +730,59 @@ fn checkout_tree_delta_to_workspace(
     let head_leaf = repo
         .get_leaf(head_idx)?
         .ok_or_else(|| SyncError::Other("corrupt head leaf".into()))?;
-    let mut files = BTreeMap::new();
-    collect_tree_files(store, head_leaf.tree_root, "", &mut files)?;
-
-    let changed: Vec<&String> = added.iter().chain(modified).collect();
-    changed
-        .par_iter()
-        .map(|path| -> Result<(), SyncError> {
-            let blob_hash = files.get(path.as_str()).ok_or_else(|| {
-                SyncError::Other(format!(
-                    "updated path '{}' is absent from the new tree",
-                    path
-                ))
-            })?;
-            let (_, content) = store.load_blob(*blob_hash)?;
-            let file_path = repo.work_dir.join(path);
-            if let Some(parent) = file_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(file_path, content)?;
-            Ok(())
-        })
-        .collect::<Result<(), SyncError>>()?;
+    let files = store.tree_blobs(Some(head_leaf.tree_root))?;
 
     for path in deleted {
-        let full_path = repo.work_dir.join(path);
-        match fs::remove_file(&full_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let mut dir = full_path.parent();
-        while let Some(d) = dir {
-            if d == repo.work_dir {
-                break;
-            }
-            if fs::read_dir(d)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false)
-            {
-                fs::remove_dir(d)?;
-                dir = d.parent();
-            } else {
-                break;
-            }
-        }
+        remove_worktree_file(&repo.work_dir, path)?;
     }
-    Ok(())
+
+    let changed: Vec<_> = added.iter().chain(modified).collect();
+    changed.par_iter().try_for_each(|path| {
+        let &(hash, mode) = files.get(path.as_str()).ok_or_else(|| {
+            SyncError::Other(format!("updated path '{path}' is absent from the new tree"))
+        })?;
+        Workspace::materialize_entry(store, &repo.work_dir, path, hash, mode)?;
+        Ok(())
+    })
 }
 
-/// Checkout the tip tree of a timeline to the workspace directory.
-///
-/// Writes all files from the target tree, deletes workspace files that are
-/// no longer in the tree (untracked ones only when the ignore rules let them
-/// through; anything `previous_head` tracked always), and cleans up empty
-/// parent directories left behind.  Returns the number of files in the
-/// target tree.
+/// Checkout the tip tree of a timeline, including its modes and symlinks.
+/// Only files visible to the workspace scan or tracked by the old head
+/// are candidates for removal.
 fn checkout_tree_to_workspace(
     repo: &Repo,
     store: &FsStore<'_>,
     timeline: &str,
     previous_head: Option<u64>,
 ) -> Result<usize, SyncError> {
-    let head_idx = repo
-        .get_timeline_head(timeline)?
-        .ok_or_else(|| SyncError::Other("no head to checkout".into()))?;
-
-    let head_leaf = repo
-        .get_leaf(head_idx)?
-        .ok_or_else(|| SyncError::Other("corrupt head leaf".into()))?;
-
-    let mut files = BTreeMap::new();
-    collect_tree_files(store, head_leaf.tree_root, "", &mut files)?;
-
-    // Write / update files from the target tree. Parallel because a clone of
-    // a large tree is tens of thousands of independent read-blob/write-file
-    // pairs, and each one is syscall-bound rather than CPU-bound.
-    files
-        .par_iter()
-        .map(|(path, blob_hash)| -> Result<(), SyncError> {
-            let (_, content) = store.load_blob(*blob_hash)?;
-            let file_path = repo.work_dir.join(path);
-
-            let should_write = if file_path.exists() {
-                let existing = fs::read(&file_path)?;
-                existing != content
-            } else {
-                true
-            };
-
-            if should_write {
-                if let Some(parent) = file_path.parent() {
-                    fs::create_dir_all(parent).ok();
-                }
-                fs::write(&file_path, &content)?;
-            }
-            Ok(())
-        })
-        .collect::<Result<(), SyncError>>()?;
-
-    // Delete workspace files that are no longer in the target tree
-    // Candidates are everything the ignore rules let through plus whatever
-    // the previous head tracked (dotfiles included), as for any checkout.
-    let mut previous = BTreeMap::new();
-    if let Some(leaf) = previous_head
-        .filter(|&idx| idx != crate::leaf::NO_PARENT)
-        .map(|idx| repo.get_leaf(idx))
-        .transpose()?
-        .flatten()
-    {
-        collect_tree_files(store, leaf.tree_root, "", &mut previous)?;
-    }
-    let ignore_cache = ignore::load_pattern_cache(&repo.work_dir);
-    let ws = crate::workspace::Workspace::new(store.cas(), &repo.work_dir, &repo.ivaldi_dir);
-    let (current_files, _) = ws
-        .scan_tracked(&ignore_cache, &previous)
-        .map_err(|e| SyncError::Other(e.to_string()))?;
-    let target_set: BTreeSet<&str> = files.keys().map(|s| s.as_str()).collect();
-
-    for path in &current_files {
-        if !target_set.contains(path.as_str()) {
-            let full_path = repo.work_dir.join(path);
-            let _ = fs::remove_file(&full_path);
-            // Clean up empty parent directories
-            let mut dir = full_path.parent();
-            while let Some(d) = dir {
-                if d == repo.work_dir {
-                    break;
-                }
-                if fs::read_dir(d)
-                    .map(|mut r| r.next().is_none())
-                    .unwrap_or(false)
-                {
-                    let _ = fs::remove_dir(d);
-                    dir = d.parent();
-                } else {
-                    break;
-                }
-            }
+    let head = repo.get_timeline_head(timeline)?;
+    let target =
+        seal_tree(repo, head)?.ok_or_else(|| SyncError::Other("no head to checkout".into()))?;
+    let from = seal_tree(
+        repo,
+        previous_head.filter(|&idx| idx != crate::leaf::NO_PARENT),
+    )?;
+    let files = store.tree_blobs(Some(target))?;
+    let previous = crate::pick::tree_files(store, from).map_err(SyncError::Other)?;
+    let ignore = ignore::load_pattern_cache(&repo.work_dir);
+    let ws = Workspace::new(store.cas(), &repo.work_dir, &repo.ivaldi_dir);
+    let (current, _) = ws.scan_tracked(&ignore, &previous)?;
+    let candidates: BTreeSet<_> = current.iter().chain(previous.keys()).collect();
+    for path in candidates {
+        if !files.contains_key(path) {
+            remove_worktree_file(&repo.work_dir, path)?;
         }
     }
-
-    let count = files.len();
-    Ok(count)
+    files.par_iter().try_for_each(|(path, &(hash, mode))| {
+        Workspace::materialize_entry(store, &repo.work_dir, path, hash, mode)
+    })?;
+    Ok(files.len())
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
+    #[error(transparent)]
+    Workspace(#[from] crate::workspace::WorkspaceError),
     #[error("GitHub error: {0}")]
     GitHub(#[from] GitHubError),
     #[error("repo error: {0}")]
@@ -1197,6 +1105,59 @@ mod tests {
         );
         assert!(!dir.path().join("old/deleted.txt").exists());
         assert!(!dir.path().join("old").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delta_checkout_retries_file_directory_transitions_and_applies_mode_only_changes() {
+        use crate::fsmerkle::{MODE_EXEC, MODE_FILE, MODE_SYMLINK};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = BTreeMap::from([
+            ("script".into(), b"script".to_vec()),
+            ("path".into(), b"file".to_vec()),
+            ("former-dir/child".into(), b"child".to_vec()),
+        ]);
+        let (mut repo, cas) = setup_checkout_repo(dir.path(), &original);
+        let store = FsStore::new(&cas);
+        checkout_tree_to_workspace(&repo, &store, "main", None).unwrap();
+        let before = repo.get_timeline_head("main").unwrap();
+        let script = store.put_blob(b"script").unwrap().0;
+        let body = store.put_blob(b"body").unwrap().0;
+        let link = store.put_blob(b"script").unwrap().0;
+        let target = store
+            .build_tree_from_entries(&BTreeMap::from([
+                ("script".into(), (script, MODE_EXEC)),
+                ("path/child".into(), (body, MODE_FILE)),
+                ("former-dir".into(), (body, MODE_FILE)),
+                ("link".into(), (link, MODE_SYMLINK)),
+            ]))
+            .unwrap();
+        cas.flush().unwrap();
+        repo.commit(target, "test-author", "updated tree").unwrap();
+
+        let (added, modified, deleted) =
+            compute_workspace_delta(&repo, &store, "main", before).unwrap();
+        assert_eq!(modified, ["script"]);
+        for _ in 0..2 {
+            checkout_tree_delta_to_workspace(&repo, &store, "main", &added, &modified, &deleted)
+                .unwrap();
+            assert_eq!(fs::read(dir.path().join("path/child")).unwrap(), b"body");
+            assert_eq!(fs::read(dir.path().join("former-dir")).unwrap(), b"body");
+            assert_eq!(
+                fs::read_link(dir.path().join("link")).unwrap(),
+                Path::new("script")
+            );
+            assert_eq!(
+                fs::metadata(dir.path().join("script"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
     }
 
     #[test]

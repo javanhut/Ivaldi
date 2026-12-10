@@ -297,8 +297,10 @@ fn file_mode(meta: &fs::Metadata) -> Option<u32> {
 /// A missing path is left alone. Exec bits are a no-op where the platform
 /// has none.
 pub(crate) fn apply_mode(path: &Path, mode: u32) -> Result<(), WorkspaceError> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(());
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_at(path, e).into()),
     };
     if mode == fsmerkle::MODE_SYMLINK {
         if meta.file_type().is_symlink() {
@@ -307,23 +309,59 @@ pub(crate) fn apply_mode(path: &Path, mode: u32) -> Result<(), WorkspaceError> {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let target = fs::read(path)?;
-            fs::remove_file(path)?;
-            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), path)?;
+            let target = fs::read(path).map_err(|e| io_at(path, e))?;
+            fs::remove_file(path).map_err(|e| io_at(path, e))?;
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), path)
+                .map_err(|e| io_at(path, e))?;
         }
         return Ok(());
     }
     #[cfg(unix)]
     if meta.is_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let perm = if mode == fsmerkle::MODE_EXEC {
-            0o755
-        } else {
-            0o644
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(perm))?;
+        set_file_mode(path, mode)?;
     }
     Ok(())
+}
+
+/// `e`, with the path it happened on in its message. A bare "Operation not
+/// permitted" from a checkout of thousands of files tells nobody which one.
+pub(crate) fn io_at(path: &Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// Give the regular file at `path` the permissions of tree mode `mode`
+/// (0755 executable, 0644 otherwise), touching it only when they differ.
+/// A chmod is refused on a file someone else owns — say one a `sudo` run
+/// left behind — even when it would change nothing, so an unconditional one
+/// fails checkouts of files whose mode is already right.
+#[cfg(unix)]
+pub(crate) fn set_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let perm = if mode == fsmerkle::MODE_EXEC {
+        0o755
+    } else {
+        0o644
+    };
+    let current = fs::metadata(path).map_err(|e| io_at(path, e))?;
+    if current.permissions().mode() & 0o777 != perm {
+        fs::set_permissions(path, fs::Permissions::from_mode(perm)).map_err(|e| io_at(path, e))?;
+    }
+    Ok(())
+}
+
+/// Write `content` to the working-tree file at `path`. A file that cannot be
+/// opened for writing in place (read-only, or owned by another user) is
+/// replaced using a temporary file in the same directory. Errors name the path.
+pub(crate) fn write_worktree_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    match fs::File::create(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            crate::atomic_io::atomic_write(path, content).map_err(|e| io_at(path, e))
+        }
+        result => {
+            let mut file = result.map_err(|e| io_at(path, e))?;
+            std::io::Write::write_all(&mut file, content).map_err(|e| io_at(path, e))
+        }
+    }
 }
 
 /// Where tree path `rel` lives in `work_dir`, or `None` when Ivaldi must not
@@ -352,6 +390,32 @@ pub(crate) fn worktree_path(work_dir: &Path, rel: &str) -> Option<PathBuf> {
     Some(full)
 }
 
+/// Remove a tracked file or link and prune its empty parents. A directory
+/// at the path can already be part of the target tree on a checkout retry.
+pub(crate) fn remove_worktree_file(work_dir: &Path, path: &str) -> std::io::Result<()> {
+    let Some(full_path) = worktree_path(work_dir, path) else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(&full_path) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => fs::remove_file(&full_path).map_err(|e| io_at(&full_path, e))?,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => return Err(io_at(&full_path, e)),
+    }
+    for parent in full_path.ancestors().skip(1).take_while(|p| *p != work_dir) {
+        match fs::remove_dir(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 /// Where to write tree path `rel`, with its parent directories in place.
 /// A symlink standing where the tree needs a directory is replaced by one
 /// (only the link goes), so the write can never follow it outside the
@@ -372,10 +436,10 @@ pub(crate) fn writable_worktree_path(
         full.push(part);
         if parts.peek().is_some() {
             if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
-                fs::remove_file(&full)?;
+                fs::remove_file(&full).map_err(|e| io_at(&full, e))?;
             }
             if fs::symlink_metadata(&full).is_err() {
-                fs::create_dir(&full)?;
+                fs::create_dir(&full).map_err(|e| io_at(&full, e))?;
             }
         }
     }
@@ -619,7 +683,7 @@ impl<'a> Workspace<'a> {
         files: &mut Vec<String>,
         dotfiles: &mut Vec<String>,
     ) -> Result<(), WorkspaceError> {
-        let entries = fs::read_dir(dir).map_err(WorkspaceError::Io)?;
+        let entries = fs::read_dir(dir).map_err(|e| io_at(dir, e))?;
 
         for entry in entries {
             let entry = entry.map_err(WorkspaceError::Io)?;
@@ -1331,53 +1395,25 @@ impl<'a> Workspace<'a> {
         ignore: &PatternCache,
     ) -> Result<(), WorkspaceError> {
         let store = FsStore::new(self.cas);
-        let mut target_files: BTreeMap<String, (B3Hash, u32)> = BTreeMap::new();
-        self.collect_tree_blobs(&store, tree_hash, "", &mut target_files)?;
+        let target_files = store.tree_blobs(Some(tree_hash))?;
 
-        let mut from_files: BTreeMap<String, B3Hash> = BTreeMap::new();
+        let mut from_files = BTreeMap::new();
         if let Some(from) = from
             && from != B3Hash::ZERO
         {
             self.collect_tree_files(&store, from, "", &mut from_files)?;
         }
 
-        // Non-ignored files plus everything `from` tracked; any other file
-        // is ignored or absent — either way we won't delete it below.
-        let current_files = self
-            .scan_tracked(ignore, &from_files)
-            .map(|(files, _)| files)
-            .unwrap_or_default();
-        let current_set: BTreeSet<String> = current_files.into_iter().collect();
-
-        // Write/update files
-        for (path, (blob_hash, mode)) in &target_files {
-            let Some(full_path) = writable_worktree_path(&self.work_dir, path)? else {
-                continue;
-            };
-
-            if *mode != crate::fsmerkle::MODE_SYMLINK
-                && store
-                    .is_chunked_blob(*blob_hash)
-                    .map_err(WorkspaceError::FsMerkle)?
-            {
-                self.write_chunked_entry(&store, &full_path, *blob_hash, *mode)?;
-                continue;
+        let (current_files, _) = self.scan_tracked(ignore, &from_files)?;
+        let candidates: BTreeSet<_> = current_files.iter().chain(from_files.keys()).collect();
+        for path in candidates {
+            if !target_files.contains_key(path) {
+                remove_worktree_file(&self.work_dir, path)?;
             }
-
-            let (_, content) = store
-                .load_blob(*blob_hash)
-                .map_err(WorkspaceError::FsMerkle)?;
-            self.write_entry(&full_path, &content, *mode)?;
         }
 
-        // Remove non-ignored files not in target tree
-        let target_set: BTreeSet<&str> = target_files.keys().map(|s| s.as_str()).collect();
-        for path in &current_set {
-            if !target_set.contains(path.as_str())
-                && let Some(full_path) = worktree_path(&self.work_dir, path)
-            {
-                let _ = fs::remove_file(&full_path);
-            }
+        for (path, (hash, mode)) in target_files {
+            Self::materialize_entry(&store, &self.work_dir, &path, hash, mode)?;
         }
 
         Ok(())
@@ -1447,75 +1483,68 @@ impl<'a> Workspace<'a> {
         Ok(())
     }
 
+    pub(crate) fn materialize_entry(
+        store: &FsStore<'_>,
+        work_dir: &Path,
+        path: &str,
+        hash: B3Hash,
+        mode: u32,
+    ) -> Result<(), WorkspaceError> {
+        let Some(full_path) = writable_worktree_path(work_dir, path)? else {
+            return Ok(());
+        };
+        // A former directory can be replaced once its tracked children
+        // are gone. A nonempty directory may contain ignored user files.
+        if fs::symlink_metadata(&full_path).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir(&full_path).map_err(|e| io_at(&full_path, e))?;
+        }
+        if mode != fsmerkle::MODE_SYMLINK && store.is_chunked_blob(hash)? {
+            return Self::write_chunked_entry(store, &full_path, hash, mode);
+        }
+        let (_, content) = store.load_blob(hash)?;
+        Self::write_entry(&full_path, &content, mode)
+    }
+
     /// Write a single materialized entry to disk, honoring its file mode:
     /// symlinks become real symlinks, executables get the exec bit set.
     /// On non-unix platforms the content is written as a plain file.
     fn write_entry(
-        &self,
         full_path: &std::path::Path,
         content: &[u8],
         mode: u32,
     ) -> Result<(), WorkspaceError> {
+        let is_symlink = fs::symlink_metadata(full_path).is_ok_and(|m| m.file_type().is_symlink());
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            if mode == crate::fsmerkle::MODE_SYMLINK {
-                // Blob content is the link target. Recreate unconditionally so a
-                // changed target is reflected (fs::read would follow the link).
-                let target = String::from_utf8_lossy(content).into_owned();
-                if full_path.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(full_path);
-                }
-                std::os::unix::fs::symlink(&target, full_path).map_err(WorkspaceError::Io)?;
+        if mode == fsmerkle::MODE_SYMLINK {
+            use std::os::unix::ffi::OsStrExt;
+            let target = std::ffi::OsStr::from_bytes(content);
+            if is_symlink && fs::read_link(full_path).is_ok_and(|p| p.as_os_str() == target) {
                 return Ok(());
             }
-
-            // Regular or executable file: skip the write if content already matches.
-            let needs_write = match fs::read(full_path) {
-                Ok(existing) => existing != content,
-                Err(_) => true,
-            };
-            if needs_write {
-                // If a symlink currently occupies this path, drop it first.
-                if full_path
-                    .symlink_metadata()
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    let _ = fs::remove_file(full_path);
-                }
-                fs::write(full_path, content).map_err(WorkspaceError::Io)?;
+            if fs::symlink_metadata(full_path).is_ok() {
+                fs::remove_file(full_path).map_err(|e| io_at(full_path, e))?;
             }
-            let perm = if mode == crate::fsmerkle::MODE_EXEC {
-                0o755
-            } else {
-                0o644
-            };
-            fs::set_permissions(full_path, fs::Permissions::from_mode(perm))
-                .map_err(WorkspaceError::Io)?;
-            Ok(())
+            std::os::unix::fs::symlink(target, full_path).map_err(|e| io_at(full_path, e))?;
+            return Ok(());
         }
 
+        if is_symlink {
+            fs::remove_file(full_path).map_err(|e| io_at(full_path, e))?;
+        }
+        if is_symlink || !fs::read(full_path).is_ok_and(|existing| existing == content) {
+            write_worktree_file(full_path, content)?;
+        }
+        #[cfg(unix)]
+        set_file_mode(full_path, mode)?;
         #[cfg(not(unix))]
-        {
-            let _ = mode;
-            let needs_write = match fs::read(full_path) {
-                Ok(existing) => existing != content,
-                Err(_) => true,
-            };
-            if needs_write {
-                fs::write(full_path, content).map_err(WorkspaceError::Io)?;
-            }
-            Ok(())
-        }
+        let _ = mode;
+        Ok(())
     }
 
     /// Like [`Self::write_entry`] for a chunked (large, regular or
     /// executable) file: streamed from the store to disk, and skipped when
     /// the file there already hashes to the same tree.
     fn write_chunked_entry(
-        &self,
         store: &FsStore<'_>,
         full_path: &Path,
         hash: B3Hash,
@@ -1536,27 +1565,32 @@ impl<'a> Workspace<'a> {
             };
         if !unchanged {
             if is_symlink {
-                let _ = fs::remove_file(full_path);
+                fs::remove_file(full_path).map_err(|e| io_at(full_path, e))?;
             }
-            let mut out =
-                std::io::BufWriter::new(fs::File::create(full_path).map_err(WorkspaceError::Io)?);
-            store
-                .write_blob_to(hash, &mut out)
-                .map_err(WorkspaceError::FsMerkle)?;
-            std::io::Write::flush(&mut out).map_err(WorkspaceError::Io)?;
+            let write = |file: &mut fs::File| -> Result<(), WorkspaceError> {
+                let mut out = std::io::BufWriter::new(file);
+                store.write_blob_to(hash, &mut out).map_err(|e| match e {
+                    fsmerkle::FsMerkleError::Cas(CasError::Io(e)) => io_at(full_path, e).into(),
+                    other => WorkspaceError::FsMerkle(other),
+                })?;
+                std::io::Write::flush(&mut out).map_err(|e| io_at(full_path, e))?;
+                Ok(())
+            };
+            match fs::File::create(full_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    crate::atomic_io::atomic_write_with(full_path, false, write).map_err(|e| {
+                        match e {
+                            WorkspaceError::Io(e) => WorkspaceError::Io(io_at(full_path, e)),
+                            other => other,
+                        }
+                    })?;
+                }
+                result => write(&mut result.map_err(|e| io_at(full_path, e))?)?,
+            }
         }
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perm = if mode == crate::fsmerkle::MODE_EXEC {
-                0o755
-            } else {
-                0o644
-            };
-            fs::set_permissions(full_path, fs::Permissions::from_mode(perm))
-                .map_err(WorkspaceError::Io)?;
-        }
+        set_file_mode(full_path, mode)?;
         #[cfg(not(unix))]
         let _ = mode;
         Ok(())
@@ -1703,9 +1737,9 @@ impl<'a> Workspace<'a> {
                     // its target may be outside the working tree. A change
                     // that is itself a link is re-linked by its `Mode` entry.
                     if fs::symlink_metadata(&full_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                        fs::remove_file(&full_path).map_err(WorkspaceError::Io)?;
+                        fs::remove_file(&full_path).map_err(|e| io_at(&full_path, e))?;
                     }
-                    fs::write(&full_path, &content).map_err(WorkspaceError::Io)?;
+                    write_worktree_file(&full_path, &content)?;
                 }
                 crate::shelf::WorkspaceChange::Mode { path, mode } => {
                     if let Some(full_path) = worktree_path(&self.work_dir, path) {
@@ -1713,22 +1747,7 @@ impl<'a> Workspace<'a> {
                     }
                 }
                 crate::shelf::WorkspaceChange::Deleted { path } => {
-                    let Some(full_path) = worktree_path(&self.work_dir, path) else {
-                        continue;
-                    };
-                    let _ = fs::remove_file(&full_path);
-                    // Best-effort cleanup of empty parents.
-                    if let Some(mut parent) = full_path.parent().map(Path::to_path_buf) {
-                        while parent.starts_with(&self.work_dir) && parent != self.work_dir {
-                            if fs::remove_dir(&parent).is_err() {
-                                break;
-                            }
-                            parent = match parent.parent() {
-                                Some(p) => p.to_path_buf(),
-                                None => break,
-                            };
-                        }
-                    }
+                    remove_worktree_file(&self.work_dir, path)?;
                 }
             }
         }
@@ -2418,6 +2437,68 @@ mod tests {
         assert!(map.contains_key("a.txt"));
         assert!(map.contains_key("nested/b.txt"));
         assert_eq!(map.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_leaves_an_up_to_date_file_alone_and_replaces_a_read_only_one() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (dir, cas) = setup_workspace();
+        let store = FsStore::new(&cas);
+        let (same, _) = store.put_blob(b"same\n").unwrap();
+        let (fresh, _) = store.put_blob(b"fresh\n").unwrap();
+        let tree = store
+            .put_tree(vec![
+                Entry {
+                    name: "locked.txt".into(),
+                    mode: MODE_FILE,
+                    kind: NodeKind::Blob,
+                    hash: fresh,
+                },
+                Entry {
+                    name: "same.txt".into(),
+                    mode: MODE_FILE,
+                    kind: NodeKind::Blob,
+                    hash: same,
+                },
+            ])
+            .unwrap();
+        let same_path = dir.path().join("same.txt");
+        let locked_path = dir.path().join("locked.txt");
+        fs::write(&same_path, b"same\n").unwrap();
+        fs::set_permissions(&same_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&locked_path, b"stale\n").unwrap();
+        fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let ctime = |p: &Path| {
+            let m = fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let same_before = ctime(&same_path);
+
+        let ws = Workspace::new(&cas, dir.path(), dir.path().join(".ivaldi"));
+        ws.materialize_with_ignore(None, tree, &PatternCache::new(&[]))
+            .unwrap();
+
+        // Already right in content and mode: not even chmod-ed. A chmod of a
+        // file someone else owns fails, which is how a sudo-left file broke
+        // `oops` with a bare "Operation not permitted".
+        assert_eq!(ctime(&same_path), same_before, "same.txt was touched");
+        // Read-only and stale: replaced, as Git's checkout would.
+        assert_eq!(fs::read(&locked_path).unwrap(), b"fresh\n");
+        assert_eq!(
+            fs::metadata(&locked_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn worktree_write_errors_name_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir/file.txt");
+        let err = write_worktree_file(&missing, b"x").unwrap_err();
+        assert!(err.to_string().contains("no-such-dir/file.txt"), "{err}");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[cfg(unix)]
@@ -3438,8 +3519,13 @@ mod tests {
         ws.materialize(root).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
 
-        // Changed on disk: rewritten.
+        // Changed on disk and read-only: replace it while streaming the blob.
         fs::write(&path, b"clobbered").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
         ws.materialize(root).unwrap();
         assert_eq!(fs::read(&path).unwrap(), content);
     }

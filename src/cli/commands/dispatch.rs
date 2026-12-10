@@ -16,7 +16,6 @@ fn command_mutates(cmd: &Commands) -> bool {
         | Commands::Reseal(_)
         | Commands::Discard(_)
         | Commands::Reverse(_)
-        | Commands::Oops(_)
         | Commands::Rewind(_)
         | Commands::Undo(_)
         | Commands::Pluck(_)
@@ -30,6 +29,7 @@ fn command_mutates(cmd: &Commands) -> bool {
         | Commands::Skip(_)
         | Commands::Unskip(_)
         | Commands::Migrate(_) => true,
+        Commands::Oops(args) => !args.list,
         Commands::Timeline(args) => !matches!(args.command, TimelineCommands::List(_)),
         Commands::Review(args) => !matches!(
             args.command,
@@ -63,6 +63,14 @@ pub fn run_command(cli: Cli) {
                         .into(),
                 );
             }
+            // Sealing or switching now would record a working tree that is
+            // half old, half new — sealing it would quietly revert the sync.
+            if !is_sync
+                && !matches!(&cmd, Commands::Oops(_))
+                && ctx.ivaldi_dir.join(crate::sync::SYNC_CHECKOUT).exists()
+            {
+                return Err(crate::sync::SYNC_CHECKOUT_PENDING.into());
+            }
             Ok(lock)
         });
         match setup {
@@ -84,6 +92,12 @@ pub fn run_command(cli: Cli) {
         if let Err(e) = marked {
             exit_with_error(&e);
         }
+    }
+
+    if matches!(&cmd, Commands::Status(_) | Commands::Diff(_))
+        && find_repo().is_ok_and(|ctx| ctx.ivaldi_dir.join(crate::sync::SYNC_CHECKOUT).exists())
+    {
+        eprintln!("{}", crate::sync::SYNC_CHECKOUT_PENDING);
     }
 
     let result = match cmd {

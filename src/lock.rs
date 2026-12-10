@@ -34,11 +34,32 @@ pub enum LockError {
     Contended,
     #[error("I/O error acquiring repository lock: {0}")]
     Io(#[from] std::io::Error),
+    #[error(
+        "refusing to run as root in a repository owned by another user: files it \
+         creates may be inaccessible later without sudo. Rerun without sudo, or correct \
+         the ownership of the affected paths first. \
+         Set IVALDI_ALLOW_ROOT=1 to override."
+    )]
+    RootInUserRepo,
 }
 
 impl RepoLock {
     /// Open/create `.ivaldi/repo.lock` and take a non-blocking exclusive lock.
+    ///
+    /// Guard the locked mutation before it can create root-owned files in
+    /// another user's repository.
     pub fn acquire(ivaldi_dir: &Path) -> Result<RepoLock, LockError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if rustix::process::geteuid().is_root()
+                && std::env::var_os("IVALDI_ALLOW_ROOT").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+                && fs::metadata(ivaldi_dir)?.uid() != 0
+            {
+                return Err(LockError::RootInUserRepo);
+            }
+        }
         let path = ivaldi_dir.join("repo.lock");
         let mut file = fs::File::options()
             .create(true)

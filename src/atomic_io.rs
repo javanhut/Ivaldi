@@ -20,7 +20,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// filesystems), fsyncs it, renames it over `path`, then best-effort fsyncs
 /// the parent directory. The parent directory must already exist.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_write_impl(path, bytes, false)
+    atomic_write_with(path, false, |file| file.write_all(bytes))
 }
 
 /// Atomically replace a secret file, creating it with owner-only permissions.
@@ -28,10 +28,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// On Unix the temporary file is created as mode 0600, so secret bytes are
 /// never visible through a permissive process umask before the final rename.
 pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_write_impl(path, bytes, true)
+    atomic_write_with(path, true, |file| file.write_all(bytes))
 }
 
-fn atomic_write_impl(path: &Path, bytes: &[u8], _secret: bool) -> std::io::Result<()> {
+pub(crate) fn atomic_write_with<E: From<std::io::Error>>(
+    path: &Path,
+    _secret: bool,
+    write: impl FnOnce(&mut fs::File) -> Result<(), E>,
+) -> Result<(), E> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -53,12 +57,12 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], _secret: bool) -> std::io::Resul
             options.mode(0o600);
         }
         let mut f = options.open(&tmp)?;
-        f.write_all(bytes)?;
+        write(&mut f)?;
         f.sync_all()?;
         crate::failpoint::fail_point("atomic_write.before_rename");
         let replaced = replace_file(&tmp, path);
         crate::failpoint::fail_point("atomic_write.after_rename");
-        replaced
+        replaced.map_err(E::from)
     })();
 
     if result.is_err() {

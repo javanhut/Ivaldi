@@ -14,6 +14,11 @@ peer-to-peer).
 | `sync/import.rs` | `import_full_history(_into)` and its phase helpers |
 | `sync/timeline_sync.rs` | `sync_timeline` (fast-forward and diverged-merge paths) |
 
+Sync integrates into the checked-out timeline. Switch to the named timeline
+before syncing it. If a fast-forward advances the timeline but the file
+update stops, run `ivaldi sync` again to finish the checkout or `ivaldi oops`
+to restore the previous head, files, and staging.
+
 **Diverged sync and collisions.** When both sides have new seals, sync fuses
 them with the same engine as `ivaldi fuse`, so edits to the same file in
 different places merge by themselves. What `sync_timeline` does about true

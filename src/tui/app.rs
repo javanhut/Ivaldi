@@ -27,6 +27,10 @@ use crate::tui::views::timeline::TimelineView;
 
 /// Run the TUI dashboard.
 pub fn run(work_dir: &Path, ivaldi_dir: &Path) -> Result<(), String> {
+    let _lock = crate::lock::RepoLock::acquire(ivaldi_dir).map_err(|e| e.to_string())?;
+    if ivaldi_dir.join(crate::sync::SYNC_CHECKOUT).exists() {
+        return Err(crate::sync::SYNC_CHECKOUT_PENDING.into());
+    }
     let repo = Repo::open(work_dir).map_err(|e| format!("Failed to open repo: {}", e))?;
 
     let ctx = AppContext {
@@ -205,6 +209,16 @@ impl App {
                     {
                         break;
                     }
+                }
+
+                if self
+                    .ctx
+                    .ivaldi_dir
+                    .join(crate::sync::SYNC_CHECKOUT)
+                    .exists()
+                {
+                    self.handle_action(Action::Error(crate::sync::SYNC_CHECKOUT_PENDING.into()));
+                    continue;
                 }
 
                 // Dispatch to active view

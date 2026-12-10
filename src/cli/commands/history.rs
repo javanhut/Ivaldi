@@ -184,7 +184,18 @@ pub(super) fn cmd_oops(args: OopsArgs, quiet: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let target = match args.id {
+    let repo = open_repo()?;
+    let mut interrupted_sync =
+        crate::sync::CheckoutJournal::load(&repo).map_err(|e| e.to_string())?;
+    let sync_snapshot = interrupted_sync.as_ref().map(|journal| journal.snapshot_id);
+    if let (Some(requested), Some(required)) = (args.id, sync_snapshot)
+        && requested != required
+    {
+        return Err(format!(
+            "undo the interrupted sync first with 'ivaldi oops {required}'"
+        ));
+    }
+    let target = match sync_snapshot.or(args.id) {
         Some(id) => mgr
             .load(id)
             .map_err(|e| e.to_string())?
@@ -195,7 +206,6 @@ pub(super) fn cmd_oops(args: OopsArgs, quiet: bool) -> Result<(), String> {
         )?,
     };
 
-    let repo = open_repo()?;
     let cas = FileCas::new(ctx.ivaldi_dir.join("objects")).map_err(|e| e.to_string())?;
 
     // A conflicted fuse has made no seal yet, so there is nothing to redo:
@@ -233,10 +243,50 @@ pub(super) fn cmd_oops(args: OopsArgs, quiet: bool) -> Result<(), String> {
         Some(original) => original.to_string(),
         None => format!("oops (undo of '{}')", target.command),
     };
-    let redo = snapshot::capture(&repo, &cas, &redo_label).map_err(|e| e.to_string())?;
-    snapshot::restore(&repo, &cas, &target).map_err(|e| e.to_string())?;
+    let redo = if let Some(journal) = &mut interrupted_sync {
+        // The current files may be a mixture of both seals. Redo should
+        // check out the incoming seal, including paths sync never reached.
+        let head = journal.begin_undo(&repo).map_err(|e| e.to_string())?;
+        snapshot::Snapshot {
+            id: 0,
+            command: redo_label,
+            timeline: target.timeline.clone(),
+            head,
+            created_at: now,
+            staged_files: Default::default(),
+            staged_deletions: Default::default(),
+            workspace_changes: Vec::new(),
+        }
+    } else {
+        snapshot::capture(&repo, &cas, &redo_label).map_err(|e| e.to_string())?
+    };
+    snapshot::restore(&repo, &cas, &target).map_err(|e| {
+        let command = args
+            .id
+            .map_or_else(|| "ivaldi oops".into(), |id| format!("ivaldi oops {id}"));
+        format!("{e}\n\nThe undo stopped partway. Fix the cause, then run '{command}' again.")
+    })?;
     crate::failpoint::fail_point("oops.before_redo_save");
-    mgr.save(&redo).map_err(|e| e.to_string())?;
+    if interrupted_sync.is_some() {
+        // Keep the bound undo snapshot available until the redo is durable.
+        // A crash after publishing the redo can reuse that same snapshot.
+        if !mgr
+            .latest()
+            .map_err(|e| e.to_string())?
+            .is_some_and(|latest| {
+                latest.id > target.id
+                    && latest.command == redo.command
+                    && latest.timeline == redo.timeline
+                    && latest.head == redo.head
+                    && latest.is_clean()
+            })
+        {
+            mgr.save(&redo).map_err(|e| e.to_string())?;
+        }
+        crate::sync::CheckoutJournal::clear(&repo).map_err(|e| e.to_string())?;
+    } else {
+        mgr.save(&redo).map_err(|e| e.to_string())?;
+    }
     mgr.remove(target.id).map_err(|e| e.to_string())?;
     // If that fuse died still owing its set-aside work, this just paid it.
     if let Some(carry) = snapshot::load_carry(&ctx.ivaldi_dir).map_err(|e| e.to_string())?

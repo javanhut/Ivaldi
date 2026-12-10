@@ -127,43 +127,51 @@ pub fn restore(repo: &Repo, cas: &FileCas, snapshot: &Snapshot) -> Result<(), Sn
         });
     }
 
+    let target_tree = if let Some(head) = snapshot.head {
+        repo.get_leaf(head)?
+            .ok_or(SnapshotError::MissingHead(head))?
+            .tree_root
+    } else {
+        let empty = crate::fsmerkle::FsStore::new(cas)
+            .put_tree(Vec::new())
+            .map_err(crate::workspace::WorkspaceError::from)?;
+        cas.flush()?;
+        empty
+    };
     let ws = Workspace::new(cas, &repo.work_dir, &repo.ivaldi_dir);
-    if let Some(head) = snapshot.head {
-        let leaf = repo
-            .get_leaf(head)?
-            .ok_or(SnapshotError::MissingHead(head))?;
-        // What the working tree was checked out at before this restore, so
-        // files only that tree tracked go too. Journaled before the head
-        // moves: a retry after a crash finds the head already moved and
-        // would otherwise take the target itself for the old tree.
-        let journal = repo.ivaldi_dir.join(RESTORE_FROM);
-        let current_head = repo.get_timeline_head(&snapshot.timeline)?;
-        let from = match fs::read_to_string(&journal) {
-            Ok(hex) => Some(
-                B3Hash::from_hex(hex.trim())
-                    .ok_or_else(|| SnapshotError::Malformed(snapshot.id, hex.clone()))?,
+    // Retain the original tree until worktree and staging have both been
+    // restored. A retry may find the head already moved, including to None.
+    let journal = repo.ivaldi_dir.join(RESTORE_FROM);
+    let current_head = repo.get_timeline_head(&snapshot.timeline)?;
+    let from = match fs::read_to_string(&journal) {
+        Ok(hex) => Some(
+            B3Hash::from_hex(hex.trim())
+                .ok_or_else(|| SnapshotError::Malformed(snapshot.id, hex.clone()))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match current_head {
+            Some(idx) => Some(
+                repo.get_leaf(idx)?
+                    .ok_or(SnapshotError::MissingHead(idx))?
+                    .tree_root,
             ),
-            Err(_) => match current_head {
-                Some(idx) => repo.get_leaf(idx)?.map(|l| l.tree_root),
-                None => None,
-            },
-        };
-        if current_head != Some(head) {
-            if let Some(from) = from {
-                crate::atomic_io::atomic_write(&journal, from.to_hex().as_bytes())?;
-            }
-            // The seals this leaves behind are orphaned, not deleted — the
-            // history is append-only — so they stay reachable by name.
-            repo.set_timeline_head(&snapshot.timeline, head)?;
+            None => None,
+        },
+        Err(e) => return Err(e.into()),
+    };
+    if current_head != snapshot.head {
+        if let Some(from) = from {
+            crate::atomic_io::atomic_write(&journal, from.to_hex().as_bytes())?;
         }
-        crate::failpoint::fail_point("oops.after_head");
-        ws.materialize_from(from, leaf.tree_root)?;
-        match fs::remove_file(&journal) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Some(head) = snapshot.head {
+            repo.set_timeline_head(&snapshot.timeline, head)?;
+        } else {
+            repo.store
+                .remove_timeline_head(&snapshot.timeline)
+                .map_err(crate::repo::RepoError::Store)?;
         }
     }
+    crate::failpoint::fail_point("oops.after_head");
+    ws.materialize_from(from, target_tree)?;
     crate::failpoint::fail_point("oops.after_materialize");
     ws.apply_changes(&snapshot.workspace_changes)?;
 
@@ -176,6 +184,11 @@ pub fn restore(repo: &Repo, cas: &FileCas, snapshot: &Snapshot) -> Result<(), Sn
         ws.staging.stage_deletion(path.clone());
     }
     ws.save()?;
+    match fs::remove_file(&journal) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 

@@ -1191,3 +1191,142 @@ fn untrack_drops_a_sealed_path_and_keeps_it_on_disk() {
     let missing = ivaldi(dir.path(), &["discard", "--untrack", "nope.txt"]);
     assert!(!missing.status.success());
 }
+
+/// Reopen the exact state between a fast-forward import and its checkout,
+/// without depending on a remote or a loopback socket.
+fn pending_fast_forward(dir: &std::path::Path, force: bool) -> (Option<u64>, u64) {
+    use ivaldi::{fsmerkle::FsStore, leaf::Leaf, repo::Repo, snapshot};
+    use std::collections::BTreeMap;
+
+    let mut repo = Repo::open(dir).unwrap();
+    let previous_head = repo.get_timeline_head("main").unwrap();
+    let snapshot_id = snapshot::take(&repo, &repo.cas, "sync").unwrap();
+    let store = FsStore::new(&repo.cas);
+    let tree = store
+        .build_tree_from_map(&BTreeMap::from([(
+            "incoming.txt".into(),
+            b"incoming\n".to_vec(),
+        )]))
+        .unwrap();
+    repo.cas.flush().unwrap();
+    let tip = "0123456789012345678901234567890123456789";
+    let mut leaf = Leaf::new(tree, "main", "Test <test@example.com>", 1, "incoming");
+    if let Some(previous) = previous_head {
+        leaf.prev_idx = previous;
+    }
+    leaf.meta.insert("git.sha1".into(), tip.into());
+    let incoming = repo.commit_raw(leaf, "main").unwrap().index;
+    let journal = serde_json::json!({
+        "timeline": "main",
+        "snapshot_id": snapshot_id,
+        "previous_head": previous_head,
+        "remote_tip": tip,
+        "force": force,
+        "undo": null
+    });
+    std::fs::write(
+        repo.ivaldi_dir.join("sync-checkout.json"),
+        journal.to_string(),
+    )
+    .unwrap();
+    (previous_head, incoming)
+}
+
+#[test]
+fn pending_forced_sync_retries_before_resolving_a_portal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    forge_with_identity(root);
+    std::fs::write(root.join("old.txt"), "old\n").unwrap();
+    seal_all(root, "old");
+    std::fs::write(root.join("untracked.txt"), "local only\n").unwrap();
+    ivaldi_ok(root, &["gather", "untracked.txt"]);
+    pending_fast_forward(root, true);
+
+    let seal = ivaldi(root, &["seal", "mixed checkout"]);
+    assert!(!seal.status.success());
+    assert!(String::from_utf8_lossy(&seal.stderr).contains("sync checkout is incomplete"));
+    let retry = ivaldi_ok(root, &["sync"]);
+    assert!(String::from_utf8_lossy(&retry.stdout).contains("Finished updating"));
+    assert!(!root.join("old.txt").exists());
+    assert!(!root.join("untracked.txt").exists());
+    assert!(!root.join(".ivaldi/sync-checkout.json").exists());
+    assert_eq!(
+        std::fs::read(root.join("incoming.txt")).unwrap(),
+        b"incoming\n"
+    );
+    let status = ivaldi_ok(root, &["status"]);
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("untracked.txt"));
+}
+
+#[test]
+fn pending_first_sync_oops_restores_a_headless_timeline_and_redoes_the_full_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    forge_with_identity(root);
+    let (before, incoming) = pending_fast_forward(root, false);
+    assert_eq!(before, None);
+    assert!(!root.join("incoming.txt").exists());
+
+    #[cfg(feature = "failpoints")]
+    {
+        let aborted = Command::new(env!("CARGO_BIN_EXE_ivaldi"))
+            .current_dir(root)
+            .env("IVALDI_FAILPOINT", "oops.after_head")
+            .arg("oops")
+            .output()
+            .unwrap();
+        assert!(!aborted.status.success());
+        assert!(
+            String::from_utf8_lossy(&aborted.stderr).contains("failpoint hit: oops.after_head")
+        );
+        let sync = ivaldi(root, &["sync"]);
+        assert!(!sync.status.success());
+        assert!(String::from_utf8_lossy(&sync.stderr).contains("undo of the interrupted sync"));
+    }
+
+    ivaldi_ok(root, &["oops"]);
+    {
+        let repo = ivaldi::repo::Repo::open(root).unwrap();
+        assert_eq!(repo.get_timeline_head("main").unwrap(), None);
+    }
+    assert!(!root.join(".ivaldi/sync-checkout.json").exists());
+    ivaldi_ok(root, &["oops"]);
+    let repo = ivaldi::repo::Repo::open(root).unwrap();
+    assert_eq!(repo.get_timeline_head("main").unwrap(), Some(incoming));
+    assert_eq!(
+        std::fs::read(root.join("incoming.txt")).unwrap(),
+        b"incoming\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_sync_keeps_its_journal_when_a_tracked_file_cannot_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    forge_with_identity(root);
+    let locked = root.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("old.txt"), "old\n").unwrap();
+    seal_all(root, "old");
+    pending_fast_forward(root, false);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = ivaldi(root, &["sync"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("locked/old.txt"), "{error}");
+    assert!(root.join(".ivaldi/sync-checkout.json").exists());
+    assert!(locked.join("old.txt").exists());
+
+    ivaldi_ok(root, &["sync"]);
+    assert!(!locked.exists());
+    assert!(!root.join(".ivaldi/sync-checkout.json").exists());
+}

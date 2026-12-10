@@ -904,14 +904,25 @@ pub(super) fn cmd_sync(args: SyncArgs, quiet: bool) -> Result<(), String> {
     use crate::sync;
 
     let mut repo = open_repo()?;
+    let current = repo.current_timeline().map_err(|e| e.to_string())?;
+    let timeline = args.timeline.unwrap_or_else(|| current.clone());
+    if timeline != current {
+        return Err(format!("switch to timeline '{timeline}' before syncing it"));
+    }
+    if sync::finish_interrupted_checkout(&repo).map_err(|e| e.to_string())? {
+        if !quiet {
+            println!(
+                "Finished updating the working directory for '{}'.",
+                color::timeline(&timeline)
+            );
+        }
+        return Ok(());
+    }
+
     let client = GitHubClient::new();
     let portal_mgr = PortalManager::new(&repo.ivaldi_dir);
     let mut portal = resolve_portal(&portal_mgr, args.portal.as_deref())?;
     follow_portal(&repo.ivaldi_dir, &mut portal, &client, quiet);
-
-    let timeline = args
-        .timeline
-        .unwrap_or_else(|| repo.current_timeline().unwrap_or_else(|_| "main".into()));
 
     if !quiet {
         println!(
