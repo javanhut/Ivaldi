@@ -985,6 +985,35 @@ mod tests {
     }
 
     #[test]
+    fn parallel_checkout_creates_shared_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = BTreeMap::new();
+        for parent in 0..32 {
+            for file in 0..16 {
+                let path = format!("core/src/module-{parent:02}/file-{file:02}.txt");
+                let content = format!("file-{file:02}\n").into_bytes();
+                files.insert(path, content);
+            }
+        }
+        let (repo, cas) = setup_checkout_repo(dir.path(), &files);
+        fs::create_dir(dir.path().join("core")).unwrap();
+        let store = FsStore::new(&cas);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        let count = pool
+            .install(|| checkout_tree_to_workspace(&repo, &store, "main", None))
+            .unwrap();
+
+        assert_eq!(count, files.len());
+        for (path, content) in files {
+            assert_eq!(fs::read(dir.path().join(path)).unwrap(), content);
+        }
+    }
+
+    #[test]
     fn checkout_deletes_removed_files() {
         let dir = tempfile::tempdir().unwrap();
 

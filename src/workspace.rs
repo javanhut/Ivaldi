@@ -434,13 +434,30 @@ pub(crate) fn writable_worktree_path(
             return Ok(None);
         }
         full.push(part);
-        if parts.peek().is_some() {
-            if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
-                fs::remove_file(&full).map_err(|e| io_at(&full, e))?;
+        if parts.peek().is_none() {
+            break;
+        }
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Err(e) = fs::remove_file(&full)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                    && !fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir())
+                {
+                    return Err(io_at(&full, e).into());
+                }
             }
-            if fs::symlink_metadata(&full).is_err() {
-                fs::create_dir(&full).map_err(|e| io_at(&full, e))?;
-            }
+            Ok(_) => return Err(io_at(&full, std::io::ErrorKind::NotADirectory.into()).into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_at(&full, e).into()),
+        }
+        // Parallel checkout workers can create the same parent concurrently.
+        // Check the entry itself so a symlink to a directory cannot pass.
+        if let Err(e) = fs::create_dir(&full)
+            && !(e.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()))
+        {
+            return Err(io_at(&full, e).into());
         }
     }
     Ok(Some(full))
