@@ -10,7 +10,7 @@
 //!        var-len header   (type:3 + size, with continuation)
 //!        zlib-deflated body
 //!   }
-//!   <SHA-1 of all preceding bytes>     20 bytes
+//!   <hash of preceding pack bytes>    20 (SHA-1) or 32 (SHA-256) bytes
 //! ```
 //!
 //! V1 ships every object as a base (no deltas). Receivers happily index a
@@ -22,7 +22,7 @@ use std::io::Write;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use rayon::prelude::*;
-use sha1::{Digest, Sha1};
+use sha1::Digest;
 
 use crate::git_export::GitObject;
 use crate::git_remote::GitObjectKind;
@@ -40,16 +40,16 @@ pub fn write_pack(objects: &[&GitObject]) -> Result<Vec<u8>, PackWriteError> {
 /// The pack trailer hashes only bytes appended by this function. Smart HTTP
 /// uses this to avoid holding a standalone pack and a second copied request
 /// body at the same time.
-pub(crate) fn write_pack_after(
+pub(crate) fn write_pack_after<const N: usize>(
     mut buf: Vec<u8>,
-    objects: &[&GitObject],
+    objects: &[&GitObject<N>],
 ) -> Result<Vec<u8>, PackWriteError> {
-    let mut hasher = Sha1::new();
+    let start = buf.len();
 
     // Header.
-    write_all(&mut buf, &mut hasher, b"PACK");
-    write_all(&mut buf, &mut hasher, &2u32.to_be_bytes());
-    write_all(&mut buf, &mut hasher, &(objects.len() as u32).to_be_bytes());
+    buf.extend_from_slice(b"PACK");
+    buf.extend_from_slice(&2u32.to_be_bytes());
+    buf.extend_from_slice(&(objects.len() as u32).to_be_bytes());
 
     // Object streams are independent in pack v2. Compress them in parallel,
     // then assemble in the caller-provided deterministic order so large
@@ -69,20 +69,20 @@ pub(crate) fn write_pack_after(
         .collect();
 
     for (header, compressed) in encoded? {
-        write_all(&mut buf, &mut hasher, &header);
-        write_all(&mut buf, &mut hasher, &compressed);
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(&compressed);
     }
 
-    let trailer = hasher.finalize();
-    buf.extend_from_slice(&trailer);
+    match N {
+        20 => buf.extend_from_slice(&sha1::Sha1::digest(&buf[start..])),
+        32 => buf.extend_from_slice(&sha2::Sha256::digest(&buf[start..])),
+        _ => {
+            return Err(PackWriteError::Other(
+                "unsupported Git object format".into(),
+            ));
+        }
+    }
     Ok(buf)
-}
-
-/// Write `data` both to `out` and to `hasher` (the trailer SHA-1 covers
-/// everything up to but not including itself).
-fn write_all(out: &mut Vec<u8>, hasher: &mut Sha1, data: &[u8]) {
-    hasher.update(data);
-    out.extend_from_slice(data);
 }
 
 /// Encode the per-object header. First byte: bit 7 = continuation, bits

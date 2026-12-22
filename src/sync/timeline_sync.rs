@@ -470,7 +470,7 @@ fn remote_tip_mapping_is_stale(
     let authenticated = leaf
         .meta
         .get("sync.remote_tip")
-        .or_else(|| leaf.meta.get("git.sha1"));
+        .or_else(|| crate::remote::imported_id(&leaf));
     if authenticated.map(String::as_str) == Some(remote_tip.sha.as_str())
         || hash_mapping.is_verified(&remote_tip.sha)
     {
@@ -917,7 +917,7 @@ pub(crate) fn finish_interrupted_checkout(repo: &Repo) -> Result<bool, SyncError
     let leaf = repo
         .get_leaf(head)?
         .ok_or_else(|| SyncError::Other(format!("leaf {head} not found")))?;
-    let reached_tip = leaf.meta.get("git.sha1") == Some(&journal.remote_tip)
+    let reached_tip = crate::remote::imported_id(&leaf) == Some(&journal.remote_tip)
         || HashMapping::new(&repo.ivaldi_dir).get_blake3(&journal.remote_tip) == Some(leaf.hash());
     if Some(head) != journal.previous_head || reached_tip {
         apply_sync_checkout(repo, &journal).map_err(checkout_retry_error)?;

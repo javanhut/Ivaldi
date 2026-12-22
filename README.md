@@ -78,18 +78,17 @@ trying to do:
   temporarily excludes a file (a regenerated lockfile, test or debug output)
   from staging — and therefore from seals and pushes — until
   `ivaldi unskip`. The list is repo-local and never committed.
-- **BLAKE3 everywhere.** All hashing is BLAKE3 — roughly 10× faster than
-  SHA-256 and cryptographically secure, where git is still migrating off
-  deprecated SHA-1.
+- **Native BLAKE3 hashing.** Ivaldi uses BLAKE3 for native objects and
+  history. The Git bridge detects SHA-1 and SHA-256 repositories automatically
+  over HTTPS and SSH. No extra flags are needed.
 - **Three transports, zero flags.** GitHub/GitLab over HTTPS, any git host
   over SSH, or direct peer-to-peer over `ivaldi://` — the same `upload` /
   `download` / `sync` commands, with the transport picked automatically
   from the URL.
-- **Git interoperability without lock-in.** Ivaldi speaks git's wire
-  protocols to existing hosts. Round-tripping a git repo through Ivaldi
-  (download → upload) preserves commit SHA-1s byte-for-byte — author,
-  committer, and timezone included — so your collaborators on plain git
-  never know the difference.
+- **Git interoperability without lock-in.** Ivaldi preserves imported
+  commit IDs when uploading to a compatible Git portal. When mirroring
+  imported history, choose a destination with the same object format.
+  Ivaldi refuses to rewrite imported commits across hash formats.
 - **Peer-to-peer built in.** Two machines can exchange code directly over
   an encrypted, mutually authenticated channel (Noise XX, ed25519) — no
   hosting service required.
@@ -245,7 +244,7 @@ The full reference with every flag is in [`docs/cli.md`](docs/cli.md), and
 | | Git | Ivaldi |
 |---|-----|--------|
 | Commit names | `a1b2c3d` | `swift-eagle-flies-high` |
-| Hashing | SHA-1 (deprecated) | BLAKE3 (10× faster) |
+| Hashing | SHA-1 or SHA-256 | BLAKE3 |
 | History model | Mutable refs, rewritable | Append-only Merkle Mountain Range |
 | Undoing a commit | `revert` / `reset` (destructive variants) | `undo` / `rewind` — old seals always recoverable |
 | Stashing | Manual `git stash` | Automatic on timeline switch |

@@ -30,7 +30,7 @@ use flate2::bufread::ZlibDecoder;
 use rayon::prelude::*;
 
 use crate::git_remote::{
-    GitObject, GitObjectKind, GitRemoteError, apply_delta, git_object_sha1, parse_object_header,
+    GitObject, GitObjectKind, GitRemoteError, apply_delta, object_digest, parse_object_header,
     parse_ofs_delta_base,
 };
 
@@ -324,11 +324,26 @@ impl<S: ReadAt + ?Sized> Read for SourceCursor<'_, S> {
 // Index pass
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum ObjectId {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl ObjectId {
+    fn hex(self) -> String {
+        match self {
+            Self::Sha1(id) => hex::encode(id),
+            Self::Sha256(id) => hex::encode(id),
+        }
+    }
+}
+
 enum EntryKind {
     Base(GitObjectKind),
     /// The base is recorded from its side, in `PackIndex::ofs_children`.
     OfsDelta,
-    RefDelta([u8; 20]),
+    RefDelta(ObjectId),
 }
 
 struct IndexEntry {
@@ -341,14 +356,24 @@ struct IndexEntry {
     kind: EntryKind,
 }
 
-/// Where every entry of a pack lives, plus the delta forest connecting them.
-/// Holds no object data.
+impl PackIndex {
+    fn object_id(&self, kind: GitObjectKind, data: &[u8]) -> ObjectId {
+        if self.sha256 {
+            ObjectId::Sha256(object_digest(kind, data))
+        } else {
+            ObjectId::Sha1(object_digest(kind, data))
+        }
+    }
+}
+
+/// Pack entry offsets and the delta forest connecting them.
 pub(crate) struct PackIndex {
+    sha256: bool,
     entries: Vec<IndexEntry>,
     /// `ofs-delta` children of each entry, by entry index.
     ofs_children: Vec<Vec<u32>>,
     /// `ref-delta` children, keyed by the base object's id.
-    ref_children: HashMap<[u8; 20], Vec<u32>>,
+    ref_children: HashMap<ObjectId, Vec<u32>>,
     /// Set once an entry has been rebuilt and handed to a sink.
     resolved: Vec<AtomicBool>,
 }
@@ -390,6 +415,7 @@ fn read_continued<R: BufRead>(reader: &mut R, out: &mut [u8]) -> Result<usize, G
 pub(crate) fn index_pack<R: BufRead>(
     reader: R,
     total_len: Option<u64>,
+    sha256: bool,
 ) -> Result<PackIndex, GitRemoteError> {
     let mut reader = CountingReader {
         inner: reader,
@@ -450,8 +476,16 @@ pub(crate) fn index_pack<R: BufRead>(
                 EntryKind::OfsDelta
             }
             7 => {
-                let mut base = [0u8; 20];
-                reader.read_exact(&mut base).map_err(|e| match e.kind() {
+                let mut base = if sha256 {
+                    ObjectId::Sha256([0; 32])
+                } else {
+                    ObjectId::Sha1([0; 20])
+                };
+                let bytes: &mut [u8] = match &mut base {
+                    ObjectId::Sha1(b) => b,
+                    ObjectId::Sha256(b) => b,
+                };
+                reader.read_exact(bytes).map_err(|e| match e.kind() {
                     io::ErrorKind::UnexpectedEof => {
                         GitRemoteError::Protocol("truncated ref-delta base".into())
                     }
@@ -500,7 +534,7 @@ pub(crate) fn index_pack<R: BufRead>(
             .map_err(|_| GitRemoteError::Protocol("unresolvable delta chain in packfile".into()))?;
         ofs_children[base].push(child);
     }
-    let mut ref_children: HashMap<[u8; 20], Vec<u32>> = HashMap::new();
+    let mut ref_children: HashMap<ObjectId, Vec<u32>> = HashMap::new();
     for (i, entry) in entries.iter().enumerate() {
         if let EntryKind::RefDelta(base) = entry.kind {
             ref_children.entry(base).or_default().push(i as u32);
@@ -509,6 +543,7 @@ pub(crate) fn index_pack<R: BufRead>(
     let resolved = (0..entries.len()).map(|_| AtomicBool::new(false)).collect();
 
     Ok(PackIndex {
+        sha256,
         entries,
         ofs_children,
         ref_children,
@@ -709,7 +744,7 @@ where
         let sha = if index.ref_children.is_empty() {
             None
         } else {
-            let sha = git_object_sha1(kind, &data);
+            let sha = index.object_id(kind, &data);
             if let Some(by_ref) = index.ref_children.get(&sha) {
                 children.extend_from_slice(by_ref);
             }
@@ -726,13 +761,13 @@ where
         &'scope self,
         scope: &rayon::Scope<'scope>,
         kind: GitObjectKind,
-        sha: Option<[u8; 20]>,
+        sha: Option<ObjectId>,
         data: Arc<Vec<u8>>,
     ) -> Result<(), GitRemoteError> {
         let len = data.len();
         let run = move |this: &Self| {
-            let sha = sha.unwrap_or_else(|| git_object_sha1(kind, &data));
-            (this.sink)(kind, hex::encode(sha), data)
+            let sha = sha.unwrap_or_else(|| this.index.object_id(kind, &data));
+            (this.sink)(kind, sha.hex(), data)
         };
         if self.queued_bytes.fetch_add(len, Ordering::Relaxed) + len > MAX_QUEUED_BYTES {
             self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
@@ -777,7 +812,7 @@ where
 
 /// Parse an in-memory pack into a `sha1 → object` map (every kind).
 pub(crate) fn parse_pack_bytes(data: &[u8]) -> Result<HashMap<String, GitObject>, GitRemoteError> {
-    let index = index_pack(data, Some(data.len() as u64))?;
+    let index = index_pack(data, Some(data.len() as u64), false)?;
     let objects = collect_objects(&index, data, |_| true)?;
     index.ensure_fully_resolved()?;
     Ok(objects)
@@ -868,6 +903,7 @@ pub(crate) fn receive_pack<R: Read>(
     response: R,
     spool_dir: &Path,
     progress: indicatif::ProgressBar,
+    sha256: bool,
 ) -> Result<ReceivedPack, GitRemoteError> {
     let spool = Spool::create(spool_dir)
         .map_err(|e| GitRemoteError::Io(format!("creating pack spool: {}", e)))?;
@@ -878,7 +914,7 @@ pub(crate) fn receive_pack<R: Read>(
             inner: &mut sideband,
             sink: io::BufWriter::with_capacity(IO_BUF, spool.file()),
         };
-        index_pack(BufReader::with_capacity(IO_BUF, &mut tee), None).and_then(|index| {
+        index_pack(BufReader::with_capacity(IO_BUF, &mut tee), None, sha256).and_then(|index| {
             tee.sink
                 .flush()
                 .map_err(|e| GitRemoteError::Io(format!("writing pack spool: {}", e)))?;
@@ -985,11 +1021,11 @@ mod tests {
 
     /// Pack: blob `v1`, an ofs-delta `v2` on it, a ref-delta `v3` on `v2`
     /// placed *before* its base is resolvable, plus one commit-kind base.
-    fn delta_pack() -> (Vec<u8>, [Vec<u8>; 3]) {
+    fn delta_pack<const N: usize>() -> (Vec<u8>, [Vec<u8>; 3]) {
         let v1 = b"first version of the file\n".to_vec();
         let v2 = b"second version of the file\n".to_vec();
         let v3 = b"third version of the file\n".to_vec();
-        let v2_sha = git_object_sha1(GitObjectKind::Blob, &v2);
+        let v2_sha = object_digest::<N>(GitObjectKind::Blob, &v2);
 
         let mut pack = Vec::new();
         pack.extend_from_slice(b"PACK");
@@ -1017,13 +1053,25 @@ mod tests {
         pack.extend(entry_header(1, commit.len()));
         pack.extend(zlib(commit));
 
-        pack.extend_from_slice(&[0u8; 20]); // trailer (not verified)
+        pack.extend_from_slice(&[0u8; N]); // trailer (not verified)
         (pack, [v1, v2, v3])
     }
 
     #[test]
+    fn resolves_sha256_ref_delta_after_offset_delta() {
+        let (pack, versions) = delta_pack::<32>();
+        let index = index_pack(pack.as_slice(), Some(pack.len() as u64), true).unwrap();
+        let objects = collect_objects(&index, pack.as_slice(), |_| true).unwrap();
+        index.ensure_fully_resolved().unwrap();
+        for version in versions {
+            let id = hex::encode(object_digest::<32>(GitObjectKind::Blob, &version));
+            assert_eq!(objects[&id].data, version);
+        }
+    }
+
+    #[test]
     fn resolves_ofs_and_ref_delta_chains() {
-        let (pack, versions) = delta_pack();
+        let (pack, versions) = delta_pack::<20>();
         let objects = parse_pack_bytes(&pack).unwrap();
         assert_eq!(objects.len(), 4);
         for v in &versions {
@@ -1035,8 +1083,8 @@ mod tests {
 
     #[test]
     fn kind_filter_splits_history_from_blobs() {
-        let (pack, _) = delta_pack();
-        let index = index_pack(pack.as_slice(), Some(pack.len() as u64)).unwrap();
+        let (pack, _) = delta_pack::<20>();
+        let index = index_pack(pack.as_slice(), Some(pack.len() as u64), false).unwrap();
         let history =
             collect_objects(&index, pack.as_slice(), |k| k != GitObjectKind::Blob).unwrap();
         assert_eq!(history.len(), 1);
@@ -1094,7 +1142,7 @@ mod tests {
 
     #[test]
     fn sideband_reader_reassembles_pack_across_frames() {
-        let (pack, _) = delta_pack();
+        let (pack, _) = delta_pack::<20>();
         let resp = sideband_response(&pack, 7);
         let mut out = Vec::new();
         let mut reader = SidebandReader::new(resp.as_slice());
@@ -1128,13 +1176,14 @@ mod tests {
 
     #[test]
     fn receive_pack_spools_and_streams_blobs() {
-        let (pack, versions) = delta_pack();
+        let (pack, versions) = delta_pack::<20>();
         let resp = sideband_response(&pack, 11);
         let dir = tempfile::tempdir().unwrap();
         let received = receive_pack(
             resp.as_slice(),
             dir.path(),
             indicatif::ProgressBar::hidden(),
+            false,
         )
         .unwrap();
         // History is in memory; blobs are not.
@@ -1371,7 +1420,8 @@ mod tests {
     }
 
     fn fetch_from(response: &[u8], head: &str, spool: &Path) -> crate::git_remote::FetchResult {
-        let received = receive_pack(response, spool, indicatif::ProgressBar::hidden()).unwrap();
+        let received =
+            receive_pack(response, spool, indicatif::ProgressBar::hidden(), false).unwrap();
         crate::git_remote::FetchResult {
             branch: "main".into(),
             head_sha: head.to_string(),
@@ -1440,6 +1490,7 @@ mod tests {
             resp.as_slice(),
             dir.path(),
             indicatif::ProgressBar::hidden(),
+            false,
         )
         .err()
         .unwrap();
@@ -1462,7 +1513,7 @@ mod tests {
         let parsed = parse_pack_bytes(&pack).unwrap();
         assert_eq!(parsed.len(), 3);
         // A 1-byte BufReader forces every boundary case in the streaming path.
-        let index = index_pack(BufReader::with_capacity(1, pack.as_slice()), None).unwrap();
+        let index = index_pack(BufReader::with_capacity(1, pack.as_slice()), None, false).unwrap();
         let streamed = collect_objects(&index, pack.as_slice(), |_| true).unwrap();
         assert_eq!(streamed.len(), 3);
         for (sha, obj) in parsed {

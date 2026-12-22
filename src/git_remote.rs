@@ -213,10 +213,22 @@ pub(crate) fn upload_pack_request(
     depth: usize,
     negotiation: &Negotiation,
 ) -> Vec<u8> {
+    let Some(first) = wants.first() else {
+        return Vec::new();
+    };
+    let format = if first.len() == 64 {
+        " object-format=sha256"
+    } else {
+        ""
+    };
+    let compatible = |id: &&String| id.len() == first.len();
     let mut body = Vec::new();
     for (i, want) in wants.iter().enumerate() {
         if i == 0 {
-            body.extend(pkt_line(&format!("want {} {}\n", want, UPLOAD_PACK_CAPS)));
+            body.extend(pkt_line(&format!(
+                "want {} {}{format}\n",
+                want, UPLOAD_PACK_CAPS
+            )));
         } else {
             body.extend(pkt_line(&format!("want {}\n", want)));
         }
@@ -224,8 +236,8 @@ pub(crate) fn upload_pack_request(
     // Only meaningful alongside haves: without them the server assumes
     // nothing about us, and a full clone must not be truncated at our old
     // boundaries.
-    if !negotiation.is_empty() {
-        for sha in &negotiation.shallow {
+    if negotiation.haves.iter().any(|id| id.len() == first.len()) {
+        for sha in negotiation.shallow.iter().filter(compatible) {
             body.extend(pkt_line(&format!("shallow {}\n", sha)));
         }
     }
@@ -233,7 +245,7 @@ pub(crate) fn upload_pack_request(
         body.extend(pkt_line(&format!("deepen {}\n", depth)));
     }
     body.extend_from_slice(b"0000");
-    for have in negotiation.haves.iter().take(MAX_HAVES) {
+    for have in negotiation.haves.iter().filter(compatible).take(MAX_HAVES) {
         body.extend(pkt_line(&format!("have {}\n", have)));
     }
     body.extend(pkt_line("done\n"));
@@ -586,7 +598,8 @@ impl SmartHttpClient {
         // the response is never buffered whole.
         let spool_dir = self.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
         let reader = resp.into_body().into_reader();
-        match crate::git_unpack::receive_pack(reader, &spool_dir, pb.clone()) {
+        match crate::git_unpack::receive_pack(reader, &spool_dir, pb.clone(), want_sha.len() == 64)
+        {
             Ok(received) => {
                 if total.is_some() {
                     pb.finish_with_message(format!("{} bytes downloaded", received.raw_bytes));
@@ -655,24 +668,22 @@ impl SmartHttpClient {
         let (discovery, base) = self.discover_refs(base, "git-receive-pack")?;
         let base = base.as_str();
         let target_ref = format!("refs/heads/{}", branch);
-        let old_sha1 = discovery
+        let old_id = discovery
             .refs
             .iter()
             .find(|r| r.name == target_ref)
-            .map(|r| r.id.clone())
-            .unwrap_or_else(|| ZERO_SHA1.to_string());
+            .map(|r| r.id.as_str());
 
         // ---- Refuse a non-fast-forward push unless forced. Some hosts
         // (git's default without receive.denyNonFastForwards) happily
         // rewrite the branch, silently destroying remote seals.
         let mapping = HashMapping::new(&repo.ivaldi_dir);
-        if old_sha1 != ZERO_SHA1 {
-            check_push_fast_forward(repo, &mapping, branch, &old_sha1, head_idx, force)?;
+        if let Some(id) = old_id {
+            check_push_fast_forward(repo, &mapping, branch, id, head_idx, force)?;
         }
 
         // ---- Translate Ivaldi history (and any tags) to git objects.
-        let prepare_pb = progress::spinner("Preparing incremental upload");
-        let plan = plan_push(
+        let plan = prepare_push(
             repo,
             branch,
             head_idx,
@@ -681,34 +692,10 @@ impl SmartHttpClient {
             include_tags,
             force,
         )?;
-        prepare_pb.finish_with_message(format!(
-            "Upload prepared ({} changed objects)",
-            plan.objects.len()
-        ));
-        if plan.updates.is_empty() {
-            return Err(nothing_to_push(&plan.skipped_tags));
-        }
-
-        // ---- Build the request body: command pkt-lines + flush + packfile.
-        let preamble = receive_pack_commands(&plan.updates);
-        let preamble_len = preamble.len();
-        let mut object_refs: Vec<&crate::git_export::GitObject> = plan.objects.values().collect();
-        object_refs.sort_by_key(|o| o.sha1);
-        let pack_pb = progress::spinner("Compressing upload pack");
-        let body = crate::git_pack_writer::write_pack_after(preamble, &object_refs)
-            .map_err(|e| GitRemoteError::Protocol(e.to_string()))?;
-        pack_pb.finish_with_message(format!("Pack ready ({} bytes)", body.len() - preamble_len));
-        // None when only tags moved — there is then no new branch tip to map.
-        let branch_new_sha1 = plan
-            .updates
-            .iter()
-            .find(|(name, _, _)| *name == target_ref)
-            .map(|(_, _, new)| new.clone());
-
         // ---- Send it in one request and parse the report-status reply.
         let pb = progress::spinner("Uploading pack");
-        let response = self.post_receive_pack(base, &body)?;
-        pb.finish_with_message(format!("Pack uploaded ({} objects)", plan.objects.len()));
+        let response = self.post_receive_pack(base, &plan.body)?;
+        pb.finish_with_message(format!("Pack uploaded ({} objects)", plan.count));
         let mut report = parse_report_status(&response)?;
         report.skipped_tags = plan.skipped_tags;
 
@@ -716,7 +703,7 @@ impl SmartHttpClient {
         // short-circuit. Non-fatal if the save fails.
         if report.unpack_ok
             && report.refs.iter().all(|r| r.error.is_none())
-            && let Some(new_sha1_hex) = branch_new_sha1
+            && let Some(new_sha1_hex) = plan.branch_tip
         {
             record_pushed_tip(repo, head_idx, &new_sha1_hex);
         }
@@ -751,8 +738,8 @@ impl SmartHttpClient {
 }
 
 /// Everything a push has to send, resolved against the server's advertisement.
-pub(crate) struct PushPlan {
-    pub objects: std::collections::BTreeMap<[u8; 20], crate::git_export::GitObject>,
+pub(crate) struct PushPlan<const N: usize = 20> {
+    pub objects: std::collections::BTreeMap<[u8; N], crate::git_export::GitObject<N>>,
     /// `(ref name, old sha1 hex, new sha1 hex)`, branch first. No-ops are
     /// already filtered out, so an empty list means there is nothing to do.
     pub updates: Vec<(String, String, String)>,
@@ -775,7 +762,8 @@ pub(crate) fn record_pushed_tip(repo: &crate::repo::Repo, head_idx: u64, sha1_he
 }
 
 /// The 40 zeros git uses for "this ref does not exist yet".
-pub(crate) const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
+#[cfg(test)]
+const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
 
 /// Expand the server's advertised commit tips through the locally known DAG.
 ///
@@ -784,14 +772,17 @@ pub(crate) const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
 /// current filesystem snapshot are known to exist on the receiver. Returning
 /// both facts lets export stop at an internal fork point and omit unchanged
 /// tree/blob bodies without confusing identity with remote presence.
-fn advertised_remote_state(
+fn advertised_remote_state<const N: usize>(
     repo: &crate::repo::Repo,
     advertised: &[AdvertisedRef],
     mapping: &crate::remote::HashMapping,
-) -> Result<(BTreeSet<[u8; 20]>, Vec<B3Hash>), GitRemoteError> {
+) -> Result<(BTreeSet<[u8; N]>, Vec<B3Hash>), GitRemoteError> {
     let mut server_has = BTreeSet::new();
-    for r in advertised.iter().filter(|r| r.id != ZERO_SHA1) {
-        if let Some(sha) = sha1_hex_to_array(&r.id) {
+    for r in advertised
+        .iter()
+        .filter(|r| r.id.bytes().any(|b| b != b'0'))
+    {
+        if let Some(sha) = crate::git_export::decode_oid::<N>(&r.id) {
             server_has.insert(sha);
         }
     }
@@ -805,7 +796,10 @@ fn advertised_remote_state(
 
     let mut remote_tree_roots = BTreeSet::new();
     let mut stack = Vec::new();
-    for r in advertised.iter().filter(|r| r.id != ZERO_SHA1) {
+    for r in advertised
+        .iter()
+        .filter(|r| r.id.bytes().any(|b| b != b'0'))
+    {
         let Some(b3) = mapping.get_blake3(&r.id) else {
             continue;
         };
@@ -836,14 +830,78 @@ fn advertised_remote_state(
     Ok((server_has, remote_tree_roots.into_iter().collect()))
 }
 
-fn sha1_hex_to_array(value: &str) -> Option<[u8; 20]> {
-    let raw = hex::decode(value).ok()?;
-    if raw.len() != 20 {
-        return None;
+pub(crate) struct PreparedPush {
+    pub body: Vec<u8>,
+    pub count: usize,
+    pub skipped_tags: Vec<String>,
+    pub branch_tip: Option<String>,
+}
+
+pub(crate) fn prepare_push(
+    repo: &crate::repo::Repo,
+    branch: &str,
+    head_idx: u64,
+    advertised: &[AdvertisedRef],
+    mapping: &crate::remote::HashMapping,
+    include_tags: bool,
+    force: bool,
+) -> Result<PreparedPush, GitRemoteError> {
+    let pb = progress::spinner("Preparing incremental upload");
+    let prepared = if advertised.first().is_some_and(|r| r.id.len() == 64) {
+        plan_push::<32>(
+            repo,
+            branch,
+            head_idx,
+            advertised,
+            mapping,
+            include_tags,
+            force,
+        )?
+        .encode(branch)?
+    } else {
+        plan_push::<20>(
+            repo,
+            branch,
+            head_idx,
+            advertised,
+            mapping,
+            include_tags,
+            force,
+        )?
+        .encode(branch)?
+    };
+    pb.finish_with_message(format!(
+        "Upload prepared ({} changed objects)",
+        prepared.count
+    ));
+    Ok(prepared)
+}
+
+impl<const N: usize> PushPlan<N> {
+    fn encode(self, branch: &str) -> Result<PreparedPush, GitRemoteError> {
+        if self.updates.is_empty() {
+            return Err(nothing_to_push(&self.skipped_tags));
+        }
+        let target = format!("refs/heads/{branch}");
+        let branch_tip = self
+            .updates
+            .iter()
+            .find(|(name, _, _)| name == &target)
+            .map(|(_, _, id)| id.clone());
+        // BTreeMap iteration already gives deterministic object ID order.
+        let objects: Vec<_> = self.objects.values().collect();
+        let body = crate::git_pack_writer::write_pack_after(
+            receive_pack_commands(&self.updates),
+            &objects,
+        )
+        .map_err(|e| GitRemoteError::Protocol(e.to_string()))?;
+        Ok(PreparedPush {
+            body,
+            count: objects.len(),
+            skipped_tags: self.skipped_tags,
+            branch_tip,
+        })
     }
-    let mut sha = [0u8; 20];
-    sha.copy_from_slice(&raw);
-    Some(sha)
 }
 
 /// Work out which refs a push should update and which objects that needs.
@@ -856,7 +914,7 @@ fn sha1_hex_to_array(value: &str) -> Option<[u8; 20]> {
 /// different object is a tag *move* — skipped unless forced, because
 /// overwriting a published release tag is exactly the kind of loss `--force`
 /// should have to be explicit about.
-pub(crate) fn plan_push(
+pub(crate) fn plan_push<const N: usize>(
     repo: &crate::repo::Repo,
     branch: &str,
     head_idx: u64,
@@ -864,13 +922,14 @@ pub(crate) fn plan_push(
     mapping: &crate::remote::HashMapping,
     include_tags: bool,
     force: bool,
-) -> Result<PushPlan, GitRemoteError> {
+) -> Result<PushPlan<N>, GitRemoteError> {
+    let zero = "0".repeat(N * 2);
     let advertised_sha = |name: &str| -> String {
         advertised
             .iter()
             .find(|r| r.name == name)
             .map(|r| r.id.clone())
-            .unwrap_or_else(|| ZERO_SHA1.to_string())
+            .unwrap_or_else(|| zero.clone())
     };
 
     // A remote tip mapped to a local fuse seal (written by older syncs) would
@@ -931,7 +990,7 @@ pub(crate) fn plan_push(
         if old == new {
             continue; // remote already has this tag at this object
         }
-        if old != ZERO_SHA1 && !force {
+        if old != zero && !force {
             skipped_tags.push(format!(
                 "{} (remote has a different object; --force to move it)",
                 update.name
@@ -974,6 +1033,9 @@ pub(crate) fn receive_pack_commands(updates: &[(String, String, String)]) -> Vec
             // request side-band-64k, so the response stays plain pkt-lines.
             line.push('\0');
             line.push_str("report-status agent=ivaldi/0.1.0");
+            if new.len() == 64 {
+                line.push_str(" object-format=sha256");
+            }
         }
         line.push('\n');
         out.extend(pkt_line(&line));
@@ -1211,6 +1273,7 @@ pub(crate) fn parse_discovery(data: &[u8]) -> Result<Discovery, GitRemoteError> 
 
     let mut refs = Vec::new();
     let mut default_branch = None;
+    let mut width = None;
 
     for line in lines.into_iter().flatten() {
         if line.starts_with(b"# service=") {
@@ -1229,7 +1292,15 @@ pub(crate) fn parse_discovery(data: &[u8]) -> Result<Discovery, GitRemoteError> 
         let mut parts = text.splitn(2, ' ');
         let id = parts.next().unwrap_or_default();
         let name = parts.next().unwrap_or_default();
-        if id.len() == 40 && !name.is_empty() {
+        if !name.is_empty() && id != "shallow" {
+            if !matches!(id.len(), 40 | 64)
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || *width.get_or_insert(id.len()) != id.len()
+            {
+                return Err(GitRemoteError::Protocol(
+                    "invalid or mixed Git object IDs".into(),
+                ));
+            }
             refs.push(AdvertisedRef {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -1240,7 +1311,23 @@ pub(crate) fn parse_discovery(data: &[u8]) -> Result<Discovery, GitRemoteError> 
             let caps = std::str::from_utf8(caps).map_err(|_| {
                 GitRemoteError::Protocol("invalid UTF-8 in capability advertisement".into())
             })?;
-            for cap in caps.split(' ') {
+            for cap in caps.split_ascii_whitespace() {
+                if let Some(format) = cap.strip_prefix("object-format=") {
+                    let len = match format {
+                        "sha1" => 40,
+                        "sha256" => 64,
+                        _ => {
+                            return Err(GitRemoteError::Protocol(format!(
+                                "unsupported Git object format {format}"
+                            )));
+                        }
+                    };
+                    if *width.get_or_insert(len) != len {
+                        return Err(GitRemoteError::Protocol(
+                            "Git object format disagrees with ref IDs".into(),
+                        ));
+                    }
+                }
                 if let Some(symref) = cap.strip_prefix("symref=HEAD:refs/heads/") {
                     default_branch = Some(symref.to_string());
                 }
@@ -1561,12 +1648,12 @@ pub(crate) fn parse_ofs_delta_base(
 }
 
 pub fn git_object_id(kind: GitObjectKind, data: &[u8]) -> String {
-    hex::encode(git_object_sha1(kind, data))
+    hex::encode(object_digest::<20>(kind, data))
 }
 
-/// A git object's id: SHA-1 over `"<kind> <len>\0"` followed by the content.
+/// A git object's id hashes `"<kind> <len>\0"` followed by the content.
 /// Hashed incrementally so a large blob is never copied just to prefix it.
-pub(crate) fn git_object_sha1(kind: GitObjectKind, data: &[u8]) -> [u8; 20] {
+pub(crate) fn object_digest<const N: usize>(kind: GitObjectKind, data: &[u8]) -> [u8; N] {
     use sha1::{Digest, Sha1};
     let kind_name = match kind {
         GitObjectKind::Commit => "commit",
@@ -1574,10 +1661,24 @@ pub(crate) fn git_object_sha1(kind: GitObjectKind, data: &[u8]) -> [u8; 20] {
         GitObjectKind::Blob => "blob",
         GitObjectKind::Tag => "tag",
     };
-    let mut hasher = Sha1::new();
-    hasher.update(format!("{} {}\0", kind_name, data.len()).as_bytes());
-    hasher.update(data);
-    hasher.finalize().into()
+    let header = format!("{} {}\0", kind_name, data.len());
+    let mut id = [0; N];
+    match N {
+        20 => id.copy_from_slice(
+            &Sha1::new()
+                .chain_update(header)
+                .chain_update(data)
+                .finalize(),
+        ),
+        32 => id.copy_from_slice(
+            &sha2::Sha256::new()
+                .chain_update(header)
+                .chain_update(data)
+                .finalize(),
+        ),
+        _ => unreachable!("only Git SHA-1 and SHA-256 are supported"),
+    }
+    id
 }
 
 /// Apply a git delta stream to `base`. Public so the fuzz target
@@ -1811,6 +1912,10 @@ fn parse_identity_line(value: &str) -> (String, String, i64, String) {
 }
 
 pub fn parse_tree(data: &[u8]) -> Result<Vec<TreeEntry>, GitRemoteError> {
+    parse_tree_with_width(data, 20)
+}
+
+fn parse_tree_with_width(data: &[u8], width: usize) -> Result<Vec<TreeEntry>, GitRemoteError> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     while idx < data.len() {
@@ -1831,11 +1936,11 @@ pub fn parse_tree(data: &[u8]) -> Result<Vec<TreeEntry>, GitRemoteError> {
             .map_err(|_| GitRemoteError::Protocol("invalid tree entry name".into()))?;
         idx += name_end + 1;
 
-        if idx + 20 > data.len() {
+        if idx + width > data.len() {
             return Err(GitRemoteError::Protocol("truncated tree entry sha".into()));
         }
-        let sha = hex::encode(&data[idx..idx + 20]);
-        idx += 20;
+        let sha = hex::encode(&data[idx..idx + width]);
+        idx += width;
 
         out.push(TreeEntry { mode, name, sha });
     }
@@ -1958,7 +2063,7 @@ pub fn import_fetch_result(
             // but before the separate Git↔Ivaldi mapping file is published.
             // The source SHA is authenticated leaf metadata, so reconstruct
             // the mapping from history instead of appending a duplicate leaf.
-            if let Some(git_sha) = leaf.meta.get("git.sha1") {
+            if let Some(git_sha) = crate::remote::imported_id(&leaf) {
                 mapping.insert(git_sha, leaf_hash);
                 leaf_idx_by_sha.insert(git_sha.clone(), idx);
             }
@@ -2152,7 +2257,7 @@ pub fn import_fetch_result(
         // Recovery anchor for the unavoidable database↔mapping-file crash
         // window. On retry this makes an already-landed leaf discoverable by
         // its remote identity without guessing from content or position.
-        leaf.meta.insert("git.sha1".into(), sha.clone());
+        crate::remote::record_imported_id(&mut leaf, sha);
         // Mark truncated ancestry in authenticated leaf metadata so a root
         // that only looks like a root is never mistaken for the real start
         // of history — by a reader, by `whereami`, or by a later deepen.
@@ -2748,7 +2853,7 @@ impl TreePlan<'_> {
                 sha: sha.to_string(),
             });
         };
-        let entries = parse_tree(&object.data)?;
+        let entries = parse_tree_with_width(&object.data, sha.len() / 2)?;
         let mut height = 0usize;
         // A directory the import drops (repository metadata) is never planned:
         // its contents are never fetched or translated.
@@ -2959,7 +3064,7 @@ fn walk_tree_for_blobs(
             sha: sha.to_string(),
         });
     };
-    for entry in parse_tree(&object.data)? {
+    for entry in parse_tree_with_width(&object.data, sha.len() / 2)? {
         // Entries the import drops are never looked at again, so their
         // blobs are neither required nor stored.
         if imported_entry_name(&entry, local.verbatim).is_none() {
@@ -3766,7 +3871,7 @@ mod tests {
         repo.commit(second_tree, "t <t@x>", "second").unwrap();
 
         let mapping = HashMapping::new(&repo.ivaldi_dir);
-        let plan = plan_push(
+        let plan = plan_push::<20>(
             &repo,
             "main",
             1,
@@ -3807,7 +3912,7 @@ mod tests {
         let remote_main =
             crate::git_export::export_chain(&repo, 2, &mapping, &BTreeSet::new()).unwrap();
         let mapping = HashMapping::new(&repo.ivaldi_dir);
-        let plan = plan_push(
+        let plan = plan_push::<20>(
             &repo,
             "fork",
             1,
@@ -3880,6 +3985,37 @@ mod tests {
             second.skipped_tags.is_empty(),
             "already-present is not a refusal worth reporting"
         );
+    }
+
+    #[test]
+    fn sha256_discovery_and_negotiation_respect_format() {
+        let tip = "a".repeat(64);
+        let mut adv = pkt_line(&format!(
+            "{tip} HEAD\0object-format=sha256 symref=HEAD:refs/heads/main\n"
+        ));
+        adv.extend(pkt_line(&format!("{tip} refs/heads/main\n")));
+        let discovery = parse_discovery(&adv).unwrap();
+        assert_eq!(
+            select_branch_from_discovery(&discovery, None).unwrap(),
+            ("main".into(), tip.clone())
+        );
+        adv.extend(pkt_line(&format!("{} refs/heads/mixed\n", "b".repeat(40))));
+        assert!(parse_discovery(&adv).is_err());
+        assert!(parse_discovery(&pkt_line(&format!("{tip} HEAD\0object-format=sha1\n"))).is_err());
+        let held = vec!["b".repeat(40), "c".repeat(64)];
+        let body = upload_pack_request(
+            &[tip],
+            0,
+            &Negotiation {
+                haves: held.clone(),
+                shallow: held,
+            },
+        );
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains(" object-format=sha256"));
+        assert!(!text.contains(&"b".repeat(40)));
+        assert!(text.contains(&format!("have {}", "c".repeat(64))));
+        assert!(text.contains(&format!("shallow {}", "c".repeat(64))));
     }
 
     #[test]

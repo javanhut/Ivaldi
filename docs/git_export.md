@@ -1,9 +1,18 @@
 # Git Export (`git_export.rs`)
 
-Translates an Ivaldi commit chain into the git objects + git SHA-1s
-needed for SSH push (`git-receive-pack`). Pairs with
+Translates an Ivaldi commit chain into the Git objects and IDs
+needed for HTTPS and SSH push (`git-receive-pack`). Pairs with
 [`git_pack_writer.rs`](git_pack_writer.md), which packages the result
 into a git-format packfile.
+
+The remote advertisement determines the object format for each upload.
+SHA-1 uses 20 bytes per ID and SHA-256 uses 32. The same width applies to
+tree entries, delta references, and the pack checksum. Commit and annotated
+tag headers use the corresponding 40 or 64 hexadecimal digits.
+
+A native seal can have one Git identity per format. Imported seals carry
+their source ID in `git.sha1` or `git.sha256` metadata. Upload refuses to
+recreate imported history in a different object format.
 
 ## What gets translated
 
@@ -17,16 +26,16 @@ Ivaldi blob CAS bytes are *literally* git's blob canonical form:
 blob <size>\0<content>
 ```
 
-So we just read the CAS bytes and use them directly. The SHA-1 is over
+So we just read the CAS bytes and use them directly. The object ID covers
 the full envelope (including the `blob <size>\0` prefix), and the body
 shipped in the pack is the raw content.
 
 ### Trees — recursive remap
 
 Ivaldi trees use a custom uvarint encoding; git trees use a sorted
-sequence of `<mode> <name>\0<20-byte-sha1>` entries. We load the Ivaldi
-tree, recursively translate every child (blob or sub-tree) to its git
-SHA-1, then emit the git tree body sorted by name.
+sequence of `<mode> <name>\0<binary-object-id>` entries. We load the Ivaldi
+tree, recursively translate every child (blob or sub-tree) to its Git
+object ID, then emit the git tree body sorted by name.
 
 Modes:
 
@@ -44,15 +53,15 @@ Ivaldi `Leaf` doesn't map 1:1 to a git commit. We mint canonical git
 commit bytes from `Leaf` fields:
 
 ```text
-tree <sha1-hex>\n
-parent <sha1-hex>\n  (zero or more, prev_idx + merge_idxs in order)
+tree <object-id-hex>\n
+parent <object-id-hex>\n  (zero or more, prev_idx + merge_idxs in order)
 author <Name> <<email>> <unix-secs> <±HHMM>\n
 committer <Name> <<email>> <unix-secs> <±HHMM>\n
 \n
 <message>
 ```
 
-Two important rules so SHA-1 matches upstream byte-for-byte when
+Two important rules so the ID matches upstream byte-for-byte when
 round-tripping a git-imported repo:
 
 1. **Verbatim message preservation.** No auto-appended trailing `\n`.
@@ -75,7 +84,7 @@ round-tripping a git-imported repo:
 `export_chain` takes a `server_has_sha1: BTreeSet<[u8; 20]>` of SHA-1s
 the *target* server already advertised in its receive-pack ref
 advertisement. While walking the local commit DAG, a leaf is skipped
-**only** when its mapped SHA-1 is in that set — i.e. that exact remote
+**only** when its mapped ID is in that set — i.e. that exact remote
 already has this commit + everything it transitively references.
 
 This is the key correctness fix vs. an earlier draft that skipped any
@@ -94,7 +103,7 @@ longer itself advertised as a tip.
 For every advertised commit that maps to a local leaf, export walks its current
 Merkle snapshot and records the reachable Ivaldi tree/blob hashes without
 loading blob bodies. When a new snapshot reuses one of those hashes, its body
-is omitted from the outgoing pack. Persistent BLAKE3↔SHA-1 identities in
+is omitted from the outgoing pack. Persistent BLAKE3 to Git identities in
 `.ivaldi/hash-map` supply the Git object name needed by the new tree.
 
 Remote presence remains portal-specific: a cached identity alone never causes
@@ -105,12 +114,12 @@ advertised by the portal handling this upload.
 
 Leaves are emitted oldest-first (by MMR index, which is monotonic in
 commit creation order). This guarantees each leaf's parents have already
-been minted (and thus their SHA-1s known) by the time we mint the leaf
+been minted (and thus their IDs known) by the time we mint the leaf
 itself.
 
 ## Object dedup
 
-Output is a `BTreeMap<[u8; 20], GitObject>` keyed by SHA-1, so the same
+Output is a `BTreeMap<[u8; N], GitObject<N>>` keyed by Git ID, so the same
 git object is never emitted twice — important for trees, where a
 sub-tree shared across many commits is encoded once.
 

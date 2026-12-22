@@ -219,7 +219,12 @@ impl SshClient {
             .take()
             .ok_or_else(|| GitRemoteError::Io("ssh child has no stdout".into()))?;
         let spool_dir = self.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let received = match crate::git_unpack::receive_pack(stdout, &spool_dir, pb.clone()) {
+        let received = match crate::git_unpack::receive_pack(
+            stdout,
+            &spool_dir,
+            pb.clone(),
+            head_sha.len() == 64,
+        ) {
             Ok(received) => received,
             Err(e) => {
                 pb.finish_and_clear();
@@ -255,10 +260,6 @@ impl SshClient {
         force: bool,
         include_tags: bool,
     ) -> Result<PushReport, GitRemoteError> {
-        use crate::git_pack_writer;
-        use crate::git_remote::{
-            ZERO_SHA1, nothing_to_push, parse_discovery, plan_push, receive_pack_commands,
-        };
         use crate::remote::HashMapping;
 
         // ---- Resolve local head.
@@ -303,15 +304,8 @@ impl SshClient {
         let discovery = crate::git_remote::parse_discovery(&adv_bytes)
             .map_err(|e| GitRemoteError::Protocol(format!("receive-pack advertisement: {}", e)))?;
 
-        let _ = parse_discovery; // silence unused-import in some build configs
-
-        // ---- Translate Ivaldi history (and any tags) to git objects.
-        // Shares `plan_push` with the HTTPS path so both agree on what the
-        // server already has, when a tag may move, and what "nothing to
-        // push" means.
         let mapping = HashMapping::new(&repo.ivaldi_dir);
-        let prepare_pb = crate::progress::spinner("Preparing incremental upload");
-        let plan = plan_push(
+        let plan = crate::git_remote::prepare_push(
             repo,
             branch,
             head_idx,
@@ -320,40 +314,8 @@ impl SshClient {
             include_tags,
             force,
         )?;
-        prepare_pb.finish_with_message(format!(
-            "Upload prepared ({} changed objects)",
-            plan.objects.len()
-        ));
-        if plan.updates.is_empty() {
-            return Err(nothing_to_push(&plan.skipped_tags));
-        }
-        let target_ref = format!("refs/heads/{}", branch);
-        let branch_new_sha1 = plan
-            .updates
-            .iter()
-            .find(|(name, _, _)| *name == target_ref)
-            .map(|(_, _, new)| new.clone());
-        let _ = ZERO_SHA1;
-
-        // For non-force pushes receive-pack itself is the source of truth on
-        // fast-forward: a non-FF branch update comes back as `ng`. `force`
-        // reaches `plan_push`, which is where it decides whether a tag that
-        // already exists remotely may be moved.
-
-        // ---- Send commands + flush + packfile.
         stdin
-            .write_all(&receive_pack_commands(&plan.updates))
-            .map_err(|e| GitRemoteError::Io(e.to_string()))?;
-
-        let mut object_refs: Vec<&crate::git_export::GitObject> = plan.objects.values().collect();
-        // Stable order — receivers don't care, but determinism helps debugging.
-        object_refs.sort_by_key(|o| o.sha1);
-        let pack_pb = crate::progress::spinner("Compressing upload pack");
-        let pack = git_pack_writer::write_pack(&object_refs)
-            .map_err(|e| GitRemoteError::Protocol(e.to_string()))?;
-        pack_pb.finish_with_message(format!("Pack ready ({} bytes)", pack.len()));
-        stdin
-            .write_all(&pack)
+            .write_all(&plan.body)
             .map_err(|e| GitRemoteError::Io(e.to_string()))?;
         stdin
             .flush()
@@ -387,7 +349,7 @@ impl SshClient {
         if report.unpack_ok
             && report.refs.iter().all(|r| r.error.is_none())
             // None when only tags moved — there is then no new tip to map.
-            && let Some(new_sha1_hex) = branch_new_sha1
+            && let Some(new_sha1_hex) = plan.branch_tip
         {
             crate::git_remote::record_pushed_tip(repo, head_idx, &new_sha1_hex);
         }

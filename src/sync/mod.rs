@@ -1,7 +1,6 @@
 //! Sync operations for Ivaldi VCS — download, upload, scout, harvest.
 //!
-//! Bridges Ivaldi's internal BLAKE3-based storage with GitHub's SHA1-based
-//! Git objects. SHA1 is used ONLY for API communication — never internally.
+//! Bridges Ivaldi's native BLAKE3 storage with SHA-1 and SHA-256 Git objects.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -561,16 +560,9 @@ struct LocalGitHistory {
 /// newest to oldest, so that if the have list is capped it keeps the commits
 /// most likely to be the fork point.
 ///
-/// Imported seals carry their id as authenticated `git.sha1` metadata;
+/// Imported seals carry their id as authenticated Git identity metadata;
 /// natively sealed, uploaded ones are known through the mapping.
 fn local_git_history(repo: &Repo, mapping: &HashMapping) -> LocalGitHistory {
-    let git_sha = |leaf: &crate::leaf::Leaf| -> Option<String> {
-        leaf.meta
-            .get("git.sha1")
-            .cloned()
-            .or_else(|| mapping.get_sha1(leaf.hash()).map(str::to_string))
-    };
-
     let mut haves = Vec::new();
     let mut shallow = Vec::new();
     let mut sealed = std::collections::HashSet::new();
@@ -584,18 +576,21 @@ fn local_git_history(repo: &Repo, mapping: &HashMapping) -> LocalGitHistory {
         let Ok(Some(leaf)) = repo.get_leaf(idx) else {
             continue;
         };
-        let Some(sha) = git_sha(&leaf) else {
-            continue;
+        let hash = leaf.hash();
+        let ids = match crate::remote::imported_id(&leaf) {
+            Some(id) => [Some(id.as_str()), None],
+            None => [mapping.get_git_id(hash, 40), mapping.get_git_id(hash, 64)],
         };
-        if !sealed.insert(sha.clone()) {
-            continue;
+        for sha in ids.into_iter().flatten() {
+            if !sealed.insert(sha.to_owned()) {
+                continue;
+            }
+            // The server must stop at truncated history boundaries.
+            if leaf.meta.contains_key("git.shallow") {
+                shallow.push(sha.to_owned());
+            }
+            haves.push(sha.to_owned());
         }
-        // The server must not assume we hold what lies behind a truncated
-        // clone's boundary.
-        if leaf.meta.contains_key("git.shallow") {
-            shallow.push(sha.clone());
-        }
-        haves.push(sha);
     }
 
     LocalGitHistory {
@@ -616,7 +611,7 @@ fn timeline_sync_state(
         return RemoteTimelineState::LocalOnly;
     };
 
-    match mapping.get_sha1(head_leaf.hash()) {
+    match mapping.get_git_id(head_leaf.hash(), branch.sha1.len()) {
         Some(sha) if sha == branch.sha1 => RemoteTimelineState::UpToDate,
         Some(_) => RemoteTimelineState::OutOfSync,
         None => RemoteTimelineState::LocalOnly,

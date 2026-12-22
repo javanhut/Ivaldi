@@ -1,26 +1,25 @@
 //! Translate an Ivaldi history slice into git-format objects + packfile.
 //!
-//! Used by SSH push (`SshClient::push_repo`) to ship native Ivaldi seals to
-//! a real git server via `git-receive-pack`. The remote server only speaks
-//! git's wire format — packfile of zlib-compressed objects with SHA-1
-//! identifiers + 20-byte trailer — so we have to translate.
+//! HTTPS and SSH push use the advertised object format throughout export.
+//! N is the raw ID width (20 for SHA-1 or 32 for SHA-256). The legacy
+//! public SHA-1 entry points default to 20 bytes.
 //!
 //! Three translations happen here:
 //!
 //! 1. **Blob**. Ivaldi blob CAS bytes are *literally* `"blob <size>\0<content>"`
 //!    — the same canonical envelope git uses. We strip the header to get the
-//!    raw body for packing; the git SHA-1 is over the full envelope.
+//!    raw body for packing; the Git object ID is over the full envelope.
 //!
 //! 2. **Tree**. Ivaldi trees use a custom uvarint encoding. We load each
 //!    Ivaldi tree, recursively translate every entry, and emit the git tree
-//!    body (`<mode> <name>\0<20-byte-sha1>` per entry, sorted by name).
+//!    body (`<mode> <name>\0<binary-object-id>` per entry, sorted by name).
 //!
 //! 3. **Commit**. Ivaldi `Leaf` doesn't map 1:1 to a git commit. We mint a
 //!    canonical git commit body from the leaf's fields:
 //!
 //!    ```text
-//!    tree <sha1-hex>\n
-//!    parent <sha1-hex>\n  (zero or more, in prev_idx + merge_idxs order)
+//!    tree <object-id-hex>\n
+//!    parent <object-id-hex>\n  (zero or more, in prev_idx + merge_idxs order)
 //!    author <Name> <<email>> <unix-secs> <±HHMM>\n
 //!    committer <Name> <<email>> <unix-secs> <±HHMM>\n
 //!    \n
@@ -37,15 +36,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cas::FileCas;
 use crate::fsmerkle::{self, FsStore, NodeKind};
-use crate::git_remote::{GitObjectKind, git_object_id};
+use crate::git_remote::{GitObjectKind, object_digest};
 use crate::hash::B3Hash;
 use crate::leaf::{Leaf, NO_PARENT};
 use crate::repo::Repo;
 
 /// One git object ready to be packed.
 #[derive(Debug, Clone)]
-pub struct GitObject {
-    pub sha1: [u8; 20],
+pub struct GitObject<const N: usize = 20> {
+    pub sha1: [u8; N],
     pub kind: GitObjectKind,
     /// Raw object body (no `<type> <size>\0` envelope — the pack writer
     /// adds its own framing).
@@ -54,29 +53,29 @@ pub struct GitObject {
 
 /// Result of translating an Ivaldi commit chain to git.
 #[derive(Debug)]
-pub struct ExportResult {
+pub struct ExportResult<const N: usize = 20> {
     /// Every distinct git object we need to send (commits + trees + blobs).
-    /// Keyed + deduped by git SHA-1.
-    pub objects: BTreeMap<[u8; 20], GitObject>,
-    /// Git SHA-1 of the new tip commit (the value `git-receive-pack`
+    /// Keyed + deduped by Git object ID.
+    pub objects: BTreeMap<[u8; N], GitObject<N>>,
+    /// Git object ID of the new tip commit (the value `git-receive-pack`
     /// expects on the right-hand side of its update command).
-    pub tip_sha1: [u8; 20],
-    /// Seal index → git SHA-1 for every leaf that now has one, whether it was
+    pub tip_sha1: [u8; N],
+    /// Seal index → Git object ID for every leaf that now has one, whether it was
     /// translated here or already mapped. Lets a caller name a seal in a ref
     /// update without re-deriving the translation.
-    pub leaf_to_git: BTreeMap<u64, [u8; 20]>,
+    pub leaf_to_git: BTreeMap<u64, [u8; N]>,
 }
 
 /// Translate every commit reachable from `head_idx` along `prev_idx +
 /// merge_idxs` into git objects.
 ///
-/// `server_has_sha1` is the set of git SHA-1s the *target* server already
-/// advertised — only commits whose mapped SHA-1 is in this set are
+/// `server_has_sha1` is the set of Git object IDs the *target* server already
+/// advertised — only commits whose mapped object ID is in this set are
 /// skipped (i.e. their tree+blob translation is also skipped, since the
 /// server already has them). Pass an empty set for an empty remote.
 ///
-/// A seal that already is a Git commit — imported (`git.sha1`) or exported
-/// before (`known_mapping`) — keeps that exact SHA-1. It is never minted
+/// A seal that already is a Git commit — imported or exported
+/// before (`known_mapping`) — keeps that exact ID. It is never minted
 /// again: it is sent only when its bytes reproduce byte-for-byte, and is
 /// otherwise referenced as a parent the server must already hold. Minting a
 /// fresh commit for it would put a second, parallel copy of history on the
@@ -92,7 +91,7 @@ pub fn export_chain(
 
 /// Translate the history reachable from several seals at once.
 ///
-/// `roots[0]` is the primary — its git SHA-1 becomes `tip_sha1`. Extra roots
+/// `roots[0]` is the primary — its Git object ID becomes `tip_sha1`. Extra roots
 /// exist so a push can carry tags whose targets sit off the branch being
 /// pushed: their commits have to reach the server too, and sharing one
 /// traversal keeps the tree/blob translation caches (and the O(leaves) seed
@@ -114,13 +113,13 @@ pub fn export_roots(
 /// `remote_tree_roots` controls which tree/blob bodies may be left out of the
 /// pack. The latter is conservative: callers pass only locally verified tree
 /// roots for commits the server directly advertised.
-pub(crate) fn export_roots_incremental(
+pub(crate) fn export_roots_incremental<const N: usize>(
     repo: &Repo,
     roots: &[u64],
     known_mapping: &crate::remote::HashMapping,
-    server_has_sha1: &BTreeSet<[u8; 20]>,
+    server_has_sha1: &BTreeSet<[u8; N]>,
     remote_tree_roots: &[B3Hash],
-) -> Result<ExportResult, ExportError> {
+) -> Result<ExportResult<N>, ExportError> {
     let primary = *roots
         .first()
         .ok_or_else(|| ExportError::Other("export needs at least one root".into()))?;
@@ -129,9 +128,9 @@ pub(crate) fn export_roots_incremental(
     let store = FsStore::new(&cas);
 
     // Per-translation state.
-    let mut objects: BTreeMap<[u8; 20], GitObject> = BTreeMap::new();
-    let mut leaf_to_git: BTreeMap<u64, [u8; 20]> = BTreeMap::new();
-    let mut tree_translation_cache: BTreeMap<B3Hash, [u8; 20]> = BTreeMap::new();
+    let mut objects: BTreeMap<[u8; N], GitObject<N>> = BTreeMap::new();
+    let mut leaf_to_git: BTreeMap<u64, [u8; N]> = BTreeMap::new();
+    let mut tree_translation_cache: BTreeMap<B3Hash, [u8; N]> = BTreeMap::new();
     // Reload independently so identities computed during this export can be
     // persisted without changing the caller's remote-state snapshot. The map
     // records deterministic object identity, not proof that any one portal
@@ -155,7 +154,7 @@ pub(crate) fn export_roots_incremental(
     // with its ancestry walked further) or it is referenced by SHA as a
     // boundary. Only seals with no identity at all get new commits.
     let mut order: Vec<u64> = Vec::new();
-    let mut boundaries: Vec<(u64, [u8; 20])> = Vec::new();
+    let mut boundaries: Vec<(u64, [u8; N])> = Vec::new();
     let mut visited: BTreeSet<u64> = BTreeSet::new();
     let mut stack: Vec<u64> = roots.to_vec();
     while let Some(idx) = stack.pop() {
@@ -177,7 +176,7 @@ pub(crate) fn export_roots_incremental(
         if server_has_sha1.contains(&sha1) {
             continue;
         }
-        let parent_shas: Option<Vec<[u8; 20]>> = leaf
+        let parent_shas: Option<Vec<[u8; N]>> = leaf
             .all_parents()
             .into_iter()
             .map(|p| {
@@ -263,7 +262,7 @@ pub(crate) fn export_roots_incremental(
             .map_err(|e| ExportError::Other(e.to_string()))?
             .ok_or_else(|| ExportError::Other(format!("leaf {} vanished", idx)))?;
 
-        // Translate the tree first — commit body needs the tree SHA-1.
+        // Translate the tree first — commit body needs the tree ID.
         let remote = remote_objects_for(&mut remote_objects, &store, remote_tree_roots)?;
         let tree_sha1 = translate_tree_incremental(
             &store,
@@ -276,7 +275,7 @@ pub(crate) fn export_roots_incremental(
         )?;
 
         // Every parent is either minted earlier in `order` or has an identity.
-        let mut parents: Vec<[u8; 20]> = Vec::new();
+        let mut parents: Vec<[u8; N]> = Vec::new();
         for p in leaf.all_parents() {
             if let Some(sha) = leaf_to_git.get(&p).copied() {
                 parents.push(sha);
@@ -285,7 +284,7 @@ pub(crate) fn export_roots_incremental(
         let parents = dedup_parents(parents);
 
         let body = mint_git_commit_body(&leaf, &tree_sha1, &parents);
-        let sha1 = commit_sha1(&body);
+        let sha1 = object_digest::<N>(GitObjectKind::Commit, &body);
         objects.insert(
             sha1,
             GitObject {
@@ -351,27 +350,30 @@ fn collect_remote_objects(
 
 /// One ref `git-receive-pack` should be told to update.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefUpdate {
+pub struct RefUpdate<const N: usize = 20> {
     /// Full ref name, e.g. `refs/tags/v1.0`.
     pub name: String,
     /// What the ref should point at afterwards.
-    pub new_sha1: [u8; 20],
+    pub new_sha1: [u8; N],
 }
 
 /// Mint the git side of a set of tags, appending any new objects to `objects`.
 ///
 /// A lightweight tag's ref points straight at the target commit. An annotated
 /// one needs a tag object, which is minted here byte-for-byte the way git
-/// would — the identity, timestamp and UTC offset all feed its SHA-1, which is
+/// would — the identity, timestamp and UTC offset all feed its object ID, which is
 /// why a downloaded tag round-trips to the same object it arrived as.
 ///
 /// Every target must already appear in `leaf_to_git`; callers get that by
 /// passing the tag targets to [`export_roots`] as extra roots.
-pub fn export_tags(
+pub fn export_tags<const N: usize>(
     tags: &[crate::tags::Tag],
-    leaf_to_git: &BTreeMap<u64, [u8; 20]>,
-    objects: &mut BTreeMap<[u8; 20], GitObject>,
-) -> Result<Vec<RefUpdate>, ExportError> {
+    leaf_to_git: &BTreeMap<u64, [u8; N]>,
+    objects: &mut BTreeMap<[u8; N], GitObject<N>>,
+) -> Result<Vec<RefUpdate<N>>, ExportError> {
+    if !matches!(N, 20 | 32) {
+        return Err(ExportError::Other("unsupported Git object ID width".into()));
+    }
     let mut updates = Vec::with_capacity(tags.len());
     for tag in tags {
         let target = leaf_to_git.get(&tag.target_index).copied().ok_or_else(|| {
@@ -385,8 +387,7 @@ pub fn export_tags(
             crate::tags::TagKind::Lightweight => target,
             crate::tags::TagKind::Annotated => {
                 let body = mint_git_tag_body(tag, &target);
-                let sha1 = sha1_hex_to_bytes(&git_object_id(GitObjectKind::Tag, &body))
-                    .expect("git_object_id returns 40-hex");
+                let sha1 = object_digest::<N>(GitObjectKind::Tag, &body);
                 objects.insert(
                     sha1,
                     GitObject {
@@ -407,7 +408,7 @@ pub fn export_tags(
 }
 
 /// Canonical git annotated-tag body.
-fn mint_git_tag_body(tag: &crate::tags::Tag, target: &[u8; 20]) -> Vec<u8> {
+fn mint_git_tag_body<const N: usize>(tag: &crate::tags::Tag, target: &[u8; N]) -> Vec<u8> {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "object {}", hex::encode(target));
@@ -431,39 +432,39 @@ fn mint_git_tag_body(tag: &crate::tags::Tag, target: &[u8; 20]) -> Vec<u8> {
 
 /// The Git commit a seal already is, if any.
 ///
-/// An imported seal's authenticated `git.sha1` wins: it is the commit the
+/// An imported seal's authenticated source ID wins: it is the commit the
 /// seal was made from, and the hash map may also name re-minted copies of it.
 /// Otherwise the identity export recorded in the hash map is used.
-pub(crate) fn seal_git_identity(
+pub(crate) fn seal_git_identity<const N: usize>(
     leaf: &Leaf,
     mapping: &crate::remote::HashMapping,
-) -> Option<[u8; 20]> {
+) -> Option<[u8; N]> {
     seal_git_identity_on(leaf, mapping, &BTreeMap::new())
 }
 
 /// [`seal_git_identity`], preferring a commit the server advertised for the
 /// seal over the map's reverse entry when the seal has no imported identity.
-fn seal_git_identity_on(
+fn seal_git_identity_on<const N: usize>(
     leaf: &Leaf,
     mapping: &crate::remote::HashMapping,
-    server_leaves: &BTreeMap<B3Hash, [u8; 20]>,
-) -> Option<[u8; 20]> {
-    if let Some(sha) = leaf.meta.get("git.sha1").and_then(|s| sha1_hex_to_bytes(s)) {
+    server_leaves: &BTreeMap<B3Hash, [u8; N]>,
+) -> Option<[u8; N]> {
+    if let Some(sha) = crate::remote::imported_id(leaf).and_then(|s| decode_oid(s)) {
         return Some(sha);
     }
     if let Some(sha) = server_leaves.get(&leaf.hash()) {
         return Some(*sha);
     }
-    mapping.get_sha1(leaf.hash()).and_then(sha1_hex_to_bytes)
+    mapping.get_git_id(leaf.hash(), N * 2).and_then(decode_oid)
 }
 
 /// Seal hash → a commit the server has for it, read through the SHA1 → BLAKE3
 /// direction of the map, which stays right even where the reverse direction
 /// has been overwritten by a duplicate.
-fn server_leaves(
+fn server_leaves<const N: usize>(
     mapping: &crate::remote::HashMapping,
-    server_has: &BTreeSet<[u8; 20]>,
-) -> BTreeMap<B3Hash, [u8; 20]> {
+    server_has: &BTreeSet<[u8; N]>,
+) -> BTreeMap<B3Hash, [u8; N]> {
     let mut out = BTreeMap::new();
     for sha in server_has {
         if let Some(b3) = mapping.get_blake3(&hex::encode(sha)) {
@@ -477,10 +478,10 @@ fn server_leaves(
 /// for a seal that is already a Git commit, either because it was imported
 /// or because the server holds a commit for it. Export never chooses to do
 /// that; this keeps a future regression from reaching a portal.
-fn refuse_reminted_copies(
+fn refuse_reminted_copies<const N: usize>(
     repo: &Repo,
     order: &[u64],
-    server_leaves: &BTreeMap<B3Hash, [u8; 20]>,
+    server_leaves: &BTreeMap<B3Hash, [u8; N]>,
 ) -> Result<(), ExportError> {
     for idx in order {
         let Some(leaf) = repo
@@ -489,9 +490,14 @@ fn refuse_reminted_copies(
         else {
             continue;
         };
-        let existing = leaf
-            .meta
-            .get("git.sha1")
+        if let Some(id) = crate::remote::imported_id(&leaf)
+            && id.len() != N * 2
+        {
+            return Err(ExportError::Other(format!(
+                "cannot preserve imported Git commit {id} on a portal with a different object format"
+            )));
+        }
+        let existing = crate::remote::imported_id(&leaf)
             .cloned()
             .or_else(|| server_leaves.get(&leaf.hash()).map(hex::encode));
         if let Some(existing) = existing {
@@ -505,19 +511,14 @@ fn refuse_reminted_copies(
     Ok(())
 }
 
-fn dedup_parents(parents: Vec<[u8; 20]>) -> Vec<[u8; 20]> {
-    let mut out: Vec<[u8; 20]> = Vec::with_capacity(parents.len());
+fn dedup_parents<const N: usize>(parents: Vec<[u8; N]>) -> Vec<[u8; N]> {
+    let mut out: Vec<[u8; N]> = Vec::with_capacity(parents.len());
     for p in parents {
         if !out.contains(&p) {
             out.push(p);
         }
     }
     out
-}
-
-fn commit_sha1(body: &[u8]) -> [u8; 20] {
-    sha1_hex_to_bytes(&git_object_id(GitObjectKind::Commit, body))
-        .expect("git_object_id returns 40-hex")
 }
 
 fn remote_objects_for<'a>(
@@ -539,13 +540,13 @@ fn remote_objects_for<'a>(
 /// this can fail for an imported seal: the original tree held files the seal
 /// does not.
 #[allow(clippy::too_many_arguments)]
-fn reproduce_commit(
+fn reproduce_commit<const N: usize>(
     store: &FsStore<'_>,
     leaf: &Leaf,
-    expected: [u8; 20],
-    parents: &[[u8; 20]],
-    cache: &mut BTreeMap<B3Hash, [u8; 20]>,
-    objects: &mut BTreeMap<[u8; 20], GitObject>,
+    expected: [u8; N],
+    parents: &[[u8; N]],
+    cache: &mut BTreeMap<B3Hash, [u8; N]>,
+    objects: &mut BTreeMap<[u8; N], GitObject<N>>,
     remote_objects: &BTreeSet<B3Hash>,
     identity_mapping: &mut crate::remote::HashMapping,
 ) -> Result<bool, ExportError> {
@@ -561,7 +562,7 @@ fn reproduce_commit(
         identity_mapping,
     )?;
     let body = mint_git_commit_body(leaf, &tree_sha1, parents);
-    if commit_sha1(&body) != expected {
+    if object_digest::<N>(GitObjectKind::Commit, &body) != expected {
         return Ok(false);
     }
     cache.extend(scratch_cache);
@@ -586,15 +587,15 @@ fn reproduce_commit(
 /// `known` holds translations whose objects are already in the pack being
 /// built; `cache` receives this call's own. They are separate so a trial
 /// translation (see [`reproduce_commit`]) can be thrown away whole.
-fn translate_tree_incremental(
+fn translate_tree_incremental<const N: usize>(
     store: &FsStore<'_>,
     tree_hash: B3Hash,
-    known: &BTreeMap<B3Hash, [u8; 20]>,
-    cache: &mut BTreeMap<B3Hash, [u8; 20]>,
-    objects: &mut BTreeMap<[u8; 20], GitObject>,
+    known: &BTreeMap<B3Hash, [u8; N]>,
+    cache: &mut BTreeMap<B3Hash, [u8; N]>,
+    objects: &mut BTreeMap<[u8; N], GitObject<N>>,
     remote_objects: &BTreeSet<B3Hash>,
     identity_mapping: &mut crate::remote::HashMapping,
-) -> Result<[u8; 20], ExportError> {
+) -> Result<[u8; N], ExportError> {
     if let Some(s) = known
         .get(&tree_hash)
         .or_else(|| cache.get(&tree_hash))
@@ -607,8 +608,8 @@ fn translate_tree_incremental(
     // metadata nor any descendant content needs to be read again.
     if remote_objects.contains(&tree_hash)
         && let Some(sha1) = identity_mapping
-            .get_sha1(tree_hash)
-            .and_then(sha1_hex_to_bytes)
+            .get_git_id(tree_hash, N * 2)
+            .and_then(decode_oid)
     {
         cache.insert(tree_hash, sha1);
         return Ok(sha1);
@@ -633,7 +634,7 @@ fn translate_tree_incremental(
             NodeKind::Blob => {
                 // Emit the git mode that matches the stored Ivaldi mode so the
                 // round-trip preserves executable bits and symlinks (which are
-                // part of the git tree object and therefore its SHA-1).
+                // part of the git tree object and therefore its object ID).
                 let mode = match entry.mode {
                     fsmerkle::MODE_EXEC => "100755",
                     fsmerkle::MODE_SYMLINK => "120000",
@@ -663,8 +664,7 @@ fn translate_tree_incremental(
         body.extend_from_slice(&child_sha1);
     }
 
-    let sha1 = sha1_hex_to_bytes(git_object_id(GitObjectKind::Tree, &body).as_str())
-        .expect("git_object_id always returns 40 hex chars");
+    let sha1 = object_digest::<N>(GitObjectKind::Tree, &body);
     identity_mapping.insert_identity(&hex::encode(sha1), tree_hash);
     if !remote_objects.contains(&tree_hash) {
         objects.insert(
@@ -700,28 +700,27 @@ fn translate_tree(
     )
 }
 
-fn translate_blob(
+fn translate_blob<const N: usize>(
     store: &FsStore<'_>,
     blob_hash: B3Hash,
-    objects: &mut BTreeMap<[u8; 20], GitObject>,
+    objects: &mut BTreeMap<[u8; N], GitObject<N>>,
     remote_objects: &BTreeSet<B3Hash>,
     identity_mapping: &mut crate::remote::HashMapping,
-) -> Result<[u8; 20], ExportError> {
+) -> Result<[u8; N], ExportError> {
     if remote_objects.contains(&blob_hash)
         && let Some(sha1) = identity_mapping
-            .get_sha1(blob_hash)
-            .and_then(sha1_hex_to_bytes)
+            .get_git_id(blob_hash, N * 2)
+            .and_then(decode_oid)
     {
         return Ok(sha1);
     }
     // `load_blob` returns (BlobNode, raw_content). We want the raw content
-    // for the git pack body; the git SHA-1 is over `blob <len>\0<content>`,
+    // for the git pack body; the Git object ID is over `blob <len>\0<content>`,
     // which is exactly the Ivaldi blob CAS canonical form.
     let (_, content) = store
         .load_blob(blob_hash)
         .map_err(|e| ExportError::Other(e.to_string()))?;
-    let sha1 = sha1_hex_to_bytes(git_object_id(GitObjectKind::Blob, &content).as_str())
-        .expect("git_object_id always returns 40 hex chars");
+    let sha1 = object_digest::<N>(GitObjectKind::Blob, &content);
     identity_mapping.insert_identity(&hex::encode(sha1), blob_hash);
     if !remote_objects.contains(&blob_hash) {
         objects.entry(sha1).or_insert(GitObject {
@@ -737,7 +736,11 @@ fn translate_blob(
 // Commit body minting
 // =====================================================================
 
-fn mint_git_commit_body(leaf: &Leaf, tree_sha1: &[u8; 20], parents: &[[u8; 20]]) -> Vec<u8> {
+fn mint_git_commit_body<const N: usize>(
+    leaf: &Leaf,
+    tree_sha1: &[u8; N],
+    parents: &[[u8; N]],
+) -> Vec<u8> {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(s, "tree {}", hex::encode(tree_sha1));
@@ -824,13 +827,9 @@ fn git_tree_entry_order(a: &fsmerkle::Entry, b: &fsmerkle::Entry) -> std::cmp::O
     next(an, a_dir).cmp(&next(bn, b_dir))
 }
 
-fn sha1_hex_to_bytes(hex: &str) -> Option<[u8; 20]> {
-    if hex.len() != 40 {
-        return None;
-    }
-    let raw = hex::decode(hex).ok()?;
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&raw);
+pub(crate) fn decode_oid<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let mut out = [0; N];
+    hex::decode_to_slice(hex, &mut out).ok()?;
     Some(out)
 }
 
@@ -867,17 +866,17 @@ mod tests {
             1_710_000_000,
             "-0500",
         );
-        let target = sha1_hex_to_bytes("1111111111111111111111111111111111111111").unwrap();
+        let target = decode_oid::<20>("1111111111111111111111111111111111111111").unwrap();
         let body = mint_git_tag_body(&tag, &target);
         assert_eq!(
-            git_object_id(GitObjectKind::Tag, &body),
+            crate::git_remote::git_object_id(GitObjectKind::Tag, &body),
             "4436bda88c6c3c22d95ab3ffd5ad450729d4fac1"
         );
     }
 
     #[test]
     fn lightweight_tags_point_straight_at_the_commit_and_mint_nothing() {
-        let commit = sha1_hex_to_bytes("2222222222222222222222222222222222222222").unwrap();
+        let commit = decode_oid::<20>("2222222222222222222222222222222222222222").unwrap();
         let leaf_to_git = BTreeMap::from([(4u64, commit)]);
         let mut objects = BTreeMap::new();
 
@@ -902,7 +901,7 @@ mod tests {
     fn a_tag_whose_target_was_not_exported_is_an_error_not_a_bad_ref() {
         // Pushing `refs/tags/x` at a commit the server never receives would
         // leave a broken ref, so this must fail loudly rather than guess.
-        let err = export_tags(
+        let err = export_tags::<20>(
             &[crate::tags::Tag::lightweight("x", 7)],
             &BTreeMap::new(),
             &mut BTreeMap::new(),
@@ -922,14 +921,14 @@ mod tests {
         let native = Leaf::new(B3Hash::digest(b"u"), "main", "A <a@x>", 2, "native");
         let native = repo.commit_raw(native, "main").unwrap().index;
 
-        let err = refuse_reminted_copies(&repo, &[imported], &BTreeMap::new()).unwrap_err();
+        let err = refuse_reminted_copies::<20>(&repo, &[imported], &BTreeMap::new()).unwrap_err();
         assert!(err.to_string().contains("second copy"), "{err}");
 
         // A native seal the server already has a commit for is refused too.
         let hash = repo.get_leaf(native).unwrap().unwrap().hash();
         let on_server = BTreeMap::from([(hash, [0xcd; 20])]);
-        assert!(refuse_reminted_copies(&repo, &[native], &on_server).is_err());
-        assert!(refuse_reminted_copies(&repo, &[native], &BTreeMap::new()).is_ok());
+        assert!(refuse_reminted_copies::<20>(&repo, &[native], &on_server).is_err());
+        assert!(refuse_reminted_copies::<20>(&repo, &[native], &BTreeMap::new()).is_ok());
     }
 
     #[test]
@@ -1094,7 +1093,7 @@ mod tests {
     #[test]
     fn translate_tree_preserves_exec_and_symlink_modes() {
         // Executable bit and symlinks are part of the git tree object (and thus
-        // its SHA-1). Export must emit 100755 / 120000, not collapse to 100644.
+        // its object ID). Export must emit 100755 / 120000, not collapse to 100644.
         let dir = tempfile::tempdir().unwrap();
         let cas = FileCas::new(dir.path().join("objects")).unwrap();
         let store = FsStore::new(&cas);
@@ -1223,7 +1222,7 @@ mod tests {
         let before_sha = translate_tree(&store, before, &mut cache, &mut objects).unwrap();
         let after_sha = translate_tree(&store, after, &mut cache, &mut objects).unwrap();
 
-        assert_ne!(before_sha, after_sha, "deletion must change the tree SHA-1");
+        assert_ne!(before_sha, after_sha, "deletion must change the tree ID");
         let after_body = &objects.get(&after_sha).unwrap().body;
         let contains = |needle: &[u8]| after_body.windows(needle.len()).any(|w| w == needle);
         assert!(contains(b"100644 a.txt\0"), "kept file present");

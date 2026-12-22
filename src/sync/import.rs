@@ -211,7 +211,7 @@ pub(super) fn import_commit_history_into(
             if let Some(leaf) = repo.get_leaf(idx)? {
                 let leaf_hash = leaf.hash();
                 hash_to_idx.insert(leaf_hash, idx);
-                if let Some(git_sha) = leaf.meta.get("git.sha1") {
+                if let Some(git_sha) = crate::remote::imported_id(&leaf) {
                     hash_mapping.insert(git_sha, leaf_hash);
                     sha_to_idx.insert(git_sha.clone(), idx);
                 }
@@ -299,7 +299,7 @@ pub(super) fn import_commit_history_into(
 
     // A crash can land every leaf but die before the temporary timeline head
     // is durably useful to the outer sync. On retry those leaves are recovered
-    // from authenticated `git.sha1` metadata and skipped, so explicitly point
+    // from authenticated Git identity metadata and skipped, so explicitly point
     // the requested timeline at the recovered remote tip as the final import
     // publication step. Without this, an all-skipped retry leaves an empty
     // temporary timeline and cannot complete a diverged fusion.
@@ -656,7 +656,7 @@ fn build_import_leaf(
     );
     leaf.prev_idx = prev_idx;
     leaf.merge_idxs = merge_idxs;
-    leaf.meta.insert("git.sha1".into(), commit.sha.clone());
+    crate::remote::record_imported_id(&mut leaf, &commit.sha);
     Ok(leaf)
 }
 
