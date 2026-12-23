@@ -257,9 +257,13 @@ impl RemoteView {
         if let Some(tx) = self.bg_sender.clone() {
             std::thread::spawn(move || {
                 let result = {
-                    let client = crate::github::GitHubClient::new();
-                    crate::sync::refresh_portal(&ivaldi_dir, &mut portal_clone, &client);
-                    crate::sync::scout(&client, &portal_clone).map_err(|e| e.to_string())
+                    with_native_remote(&portal_clone, |remote| remote.timelines()).unwrap_or_else(
+                        || {
+                            let client = crate::github::GitHubClient::new();
+                            crate::sync::refresh_portal(&ivaldi_dir, &mut portal_clone, &client);
+                            crate::sync::scout(&client, &portal_clone).map_err(|e| e.to_string())
+                        },
+                    )
                 };
                 let _ = tx.send(BgResult::ScoutDone(result));
             });
@@ -286,14 +290,17 @@ impl RemoteView {
         if let Some(tx) = self.bg_sender.clone() {
             std::thread::spawn(move || {
                 let result = (|| -> Result<String, String> {
+                    let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
+                    let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
+                    if let Some(result) = upload_native(&portal, &mut repo, &timeline) {
+                        return result;
+                    }
                     let client = crate::github::GitHubClient::new();
                     if !client.is_authenticated() {
                         return Err("Not authenticated".to_string());
                     }
                     crate::sync::refresh_portal(&ivaldi_dir, &mut portal, &client);
                     let (owner, repo_name) = (portal.owner.clone(), portal.repo.clone());
-                    let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
-                    let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
                     // As in `do_sync`, collisions are parked for the Fuse tab.
                     let outcome = crate::sync::upload(
                         &client,
@@ -349,14 +356,27 @@ impl RemoteView {
         if let Some(tx) = self.bg_sender.clone() {
             std::thread::spawn(move || {
                 let result = (|| -> Result<String, String> {
+                    let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
+                    let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
+                    let native = with_native_remote(&portal, |remote| {
+                        crate::sync::hub::sync(
+                            remote,
+                            &mut repo,
+                            &timeline,
+                            &mut |_, _| true,
+                            false,
+                            crate::sync::Collisions::Park,
+                        )
+                    });
+                    if let Some(result) = native {
+                        return result.map(|_| "Sync complete".to_string());
+                    }
                     let client = crate::github::GitHubClient::new();
                     if !client.is_authenticated() {
                         return Err("Not authenticated".to_string());
                     }
                     crate::sync::refresh_portal(&ivaldi_dir, &mut portal, &client);
                     let (owner, repo_name) = (portal.owner.clone(), portal.repo.clone());
-                    let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
-                    let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
                     // The user explicitly triggered this sync from the TUI,
                     // which is their consent (equivalent to `sync --yes`);
                     // this background thread has no stdin to prompt on.
@@ -406,8 +426,14 @@ impl RemoteView {
                     let client = crate::github::GitHubClient::new();
                     crate::sync::refresh_portal(&ivaldi_dir, &mut portal_clone, &client);
                     let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
-                    let harvested = crate::sync::harvest(&client, &mut repo, &portal_clone, &names)
-                        .map_err(|e| e.to_string())?;
+                    let native = with_native_remote(&portal_clone, |remote| {
+                        crate::sync::hub::harvest(remote, &mut repo, &names)
+                    });
+                    let harvested = match native {
+                        Some(result) => result?,
+                        None => crate::sync::harvest(&client, &mut repo, &portal_clone, &names)
+                            .map_err(|e| e.to_string())?,
+                    };
                     let parked: Vec<&str> = harvested
                         .iter()
                         .filter_map(|h| h.parked_on.as_deref())
@@ -427,6 +453,62 @@ impl RemoteView {
 
         Action::Consumed
     }
+}
+
+/// Run `f` against `portal`'s peer or hub, or return `None` if the portal is a
+/// Git host. The TUI owns the terminal, so it cannot ask about a key it has
+/// not seen before; that first connection has to be made from the shell.
+fn with_native_remote<T>(
+    portal: &crate::portal::Portal,
+    f: impl FnOnce(&crate::sync::hub::Remote<'_>) -> Result<T, crate::sync::SyncError>,
+) -> Option<Result<T, String>> {
+    let crate::portal::Transport::Peer(url) = portal.transport() else {
+        return None;
+    };
+    Some((|| {
+        let path = crate::identity::default_path().ok_or("could not resolve $HOME")?;
+        let identity =
+            crate::identity::Identity::load_or_create(&path).map_err(|e| e.to_string())?;
+        if let Some(known) = crate::known_peers::KnownPeers::default_for_user()
+            && !known
+                .list()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|(address, _)| *address == url.socket_addr())
+        {
+            return Err(format!(
+                "{}:{} is not trusted yet. Run 'ivaldi scout' in a shell to check its key.",
+                url.host, url.port
+            ));
+        }
+        f(&crate::sync::hub::Remote {
+            url: &url,
+            identity: &identity,
+            tofu: crate::known_peers::TofuPolicy::StrictKnown,
+        })
+        .map_err(sync_error_message)
+    })())
+}
+
+fn upload_native(
+    portal: &crate::portal::Portal,
+    repo: &mut crate::repo::Repo,
+    timeline: &str,
+) -> Option<Result<String, String>> {
+    use crate::sync::hub::{self, Landed};
+    with_native_remote(portal, |remote| {
+        if !remote.url.is_hosted() {
+            let pushed =
+                crate::p2p::push_to(remote.url, repo, remote.identity, timeline, remote.tofu)?;
+            return Ok(format!("Upload complete: landed as {}", pushed.landed_as));
+        }
+        let outcome = hub::upload(remote, repo, timeline, crate::sync::Collisions::Park)?;
+        Ok(match outcome.landed {
+            Landed::NothingToPush => format!("{timeline}: nothing to push"),
+            Landed::OnTimeline | Landed::Unconfirmed => format!("Upload complete: {timeline}"),
+            Landed::Waiting => format!("{timeline} uploaded; the hub is holding it to be fused"),
+        })
+    })
 }
 
 fn sync_error_message(error: crate::sync::SyncError) -> String {

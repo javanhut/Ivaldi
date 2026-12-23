@@ -256,6 +256,57 @@ pub fn sync_timeline(
     }
     let remote_tip_sha = remote_commits[0].sha.clone();
 
+    integrate(
+        repo,
+        Incoming {
+            timeline,
+            remote: &format!("{owner}/{repo_name}"),
+            remote_tip: &remote_tip_sha,
+            common_ancestor: common_ancestor_idx,
+            remote_seals: new_remote_count,
+            local_seals: new_local_count as usize,
+        },
+        |repo, onto| {
+            import_commit_history_into(client, repo, owner, repo_name, onto, remote_commits)?;
+            Ok(())
+        },
+        consent,
+        force,
+        collisions,
+    )
+}
+
+/// Remote seals about to be integrated into a local timeline.
+pub(super) struct Incoming<'a> {
+    pub timeline: &'a str,
+    /// The remote as shown to the user, e.g. `owner/repo`.
+    pub remote: &'a str,
+    /// The remote's own id for its tip: a Git commit id, or [`native_tip`].
+    pub remote_tip: &'a str,
+    pub common_ancestor: Option<u64>,
+    pub remote_seals: usize,
+    pub local_seals: usize,
+}
+
+/// Marks a tip id as an Ivaldi hash, which must never be recorded as a Git id.
+const NATIVE_TIP: &str = "b3:";
+
+pub(super) fn native_tip(hash_hex: &str) -> String {
+    format!("{NATIVE_TIP}{hash_hex}")
+}
+
+/// Fast-forward or fuse `incoming` into the checked-out timeline, asking
+/// first. `import` points the timeline it is given at the remote tip.
+pub(super) fn integrate(
+    repo: &mut Repo,
+    incoming: Incoming<'_>,
+    import: impl FnOnce(&mut Repo, &str) -> Result<(), SyncError>,
+    consent: &mut dyn FnMut(usize, usize) -> bool,
+    force: bool,
+    collisions: Collisions<'_>,
+) -> Result<SyncResult, SyncError> {
+    let local_head_idx = repo.get_timeline_head(incoming.timeline)?;
+
     // Sync rewrites the workspace to match the incoming tree (overwriting and
     // deleting files), so any uncommitted change would be silently lost.
     // Refuse before touching anything if the working tree is dirty — unless
@@ -268,7 +319,7 @@ pub fn sync_timeline(
     // Consent gate: everything above only fetched and compared; everything
     // below mutates the user's timeline. Ivaldi never integrates remote
     // changes without permission.
-    if !consent(new_remote_count, new_local_count as usize) {
+    if !consent(incoming.remote_seals, incoming.local_seals) {
         return Err(SyncError::Declined);
     }
 
@@ -278,36 +329,23 @@ pub fn sync_timeline(
     let snapshot = crate::snapshot::take(repo, &repo.cas, "sync")
         .map_err(|e| SyncError::Other(e.to_string()))?;
 
-    if new_local_count == 0 {
+    if incoming.local_seals == 0 {
         let journal = CheckoutJournal {
-            timeline: timeline.to_string(),
+            timeline: incoming.timeline.to_string(),
             snapshot_id: snapshot,
             previous_head: local_head_idx,
-            remote_tip: remote_tip_sha,
+            remote_tip: incoming.remote_tip.to_string(),
             force,
             undo: None,
         };
-        return fast_forward(repo, journal, |repo, timeline| {
-            import_commit_history_into(client, repo, owner, repo_name, timeline, remote_commits)?;
-            Ok(())
-        });
+        return fast_forward(repo, journal, import);
     }
 
     if force {
         discard_staged_changes(repo)?;
     }
 
-    let result = sync_diverged(
-        client,
-        repo,
-        owner,
-        repo_name,
-        timeline,
-        common_ancestor_idx,
-        &remote_tip_sha,
-        remote_commits,
-        collisions,
-    );
+    let result = sync_diverged(repo, incoming, import, collisions);
     // A sync that backed out integrated nothing, so there is nothing for
     // `oops` to undo — and a snapshot of it would sit in front of the one the
     // user actually wants.
@@ -377,7 +415,7 @@ fn discard_staged_changes(repo: &Repo) -> Result<(), SyncError> {
 }
 
 /// A `SyncResult` for the nothing-to-do case.
-fn up_to_date_result() -> SyncResult {
+pub(super) fn up_to_date_result() -> SyncResult {
     SyncResult {
         added: vec![],
         modified: vec![],
@@ -676,18 +714,19 @@ fn checkout_retry_error(error: SyncError) -> SyncError {
 
 /// Sync diverged path: import remote commits into a temp timeline, three-way
 /// fuse against the common ancestor, then clean up the temp timeline.
-#[allow(clippy::too_many_arguments)]
 fn sync_diverged(
-    client: &GitHubClient,
     repo: &mut Repo,
-    owner: &str,
-    repo_name: &str,
-    timeline: &str,
-    common_ancestor_idx: Option<u64>,
-    remote_tip_sha: &str,
-    remote_commits: Vec<CommitInfo>,
+    incoming: Incoming<'_>,
+    import: impl FnOnce(&mut Repo, &str) -> Result<(), SyncError>,
     collisions: Collisions<'_>,
 ) -> Result<SyncResult, SyncError> {
+    let Incoming {
+        timeline,
+        remote,
+        remote_tip: remote_tip_sha,
+        common_ancestor: common_ancestor_idx,
+        ..
+    } = incoming;
     // Same value as captured before the ancestor search: nothing between
     // there and here mutates this timeline's head.
     let local_head_idx = repo.get_timeline_head(timeline)?;
@@ -715,14 +754,7 @@ fn sync_diverged(
     crate::failpoint::fail_point("sync.after_temp_timeline");
 
     // Import remote history into temp timeline (fetch from real remote branch)
-    let _import = import_commit_history_into(
-        client,
-        repo,
-        owner,
-        repo_name,
-        &temp_timeline,
-        remote_commits,
-    )?;
+    import(repo, &temp_timeline)?;
 
     // Get file sets for three-way merge
     let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
@@ -768,10 +800,9 @@ fn sync_diverged(
         };
         match collisions {
             Collisions::Ask(resolver) => {
-                let remote = format!("{owner}/{repo_name}");
                 let labels = crate::resolve::Labels {
                     mine: timeline,
-                    theirs: &remote,
+                    theirs: remote,
                     on_quit: "cancels the sync; nothing has been integrated",
                 };
                 for conflict in &fuse_result.conflicts {
@@ -857,10 +888,7 @@ fn sync_diverged(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
-        format!(
-            "Fused sync from {}/{} (branch: {})",
-            owner, repo_name, timeline
-        ),
+        format!("Fused sync from {remote} (branch: {timeline})"),
     );
     fuse_leaf.prev_idx = our_head;
     if their_head != crate::leaf::NO_PARENT {
@@ -915,7 +943,7 @@ fn sync_diverged(
 /// The append-only fuse transaction is authoritative only when its parents
 /// exactly match the journal; otherwise no fuse landed and the temp state is
 /// discarded. Repeating this recovery is harmless.
-fn recover_interrupted_sync(repo: &mut Repo) -> Result<(), SyncError> {
+pub(super) fn recover_interrupted_sync(repo: &mut Repo) -> Result<(), SyncError> {
     let path = repo.ivaldi_dir.join(SYNC_JOURNAL);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -1052,7 +1080,7 @@ fn map_remote_tip_to_imported_leaf(
     remote_tip_sha: &str,
     imported_tip_idx: u64,
 ) -> Result<(), SyncError> {
-    if imported_tip_idx == crate::leaf::NO_PARENT {
+    if imported_tip_idx == crate::leaf::NO_PARENT || remote_tip_sha.starts_with(NATIVE_TIP) {
         return Ok(());
     }
     let Some(imported_tip) = repo.get_leaf(imported_tip_idx)? else {
@@ -1781,9 +1809,10 @@ mod tests {
             sha1: DIVERGED_REMOTE_TIP.into(),
         };
         with_mock_github(|client| {
-            super::super::land_branch(repo, &branch, |repo, onto| {
+            super::super::land_branch(repo, &branch.name, |repo, onto| {
                 let commits = client.list_commits("o", "r", "main", 0)?;
-                import_commit_history_into(client, repo, "o", "r", onto, commits)
+                let import = import_commit_history_into(client, repo, "o", "r", onto, commits)?;
+                Ok((import, branch.sha1.clone()))
             })
         })
         .map(|(_, parked)| parked)

@@ -1,6 +1,7 @@
 //! Network commands: portal, auth, download, upload, scout, harvest, sync, serve, peer.
 
 use super::*;
+use crate::portal::Transport;
 
 /// "portal 'x' not found" error naming the configured portals, so a typo is
 /// fixable from the message alone.
@@ -54,13 +55,19 @@ fn follow_portal(
     }
 }
 
+/// This machine's key, which peers and hubs know it by.
+fn load_identity() -> Result<crate::identity::Identity, String> {
+    let path =
+        crate::identity::default_path().ok_or("could not resolve $HOME for ~/.ivaldi/identity")?;
+    crate::identity::Identity::load_or_create(&path).map_err(|e| e.to_string())
+}
+
 pub(super) fn cmd_portal(args: PortalArgs, quiet: bool) -> Result<(), String> {
     let ctx = find_repo()?;
     let mgr = PortalManager::new(&ctx.ivaldi_dir);
     match args.command {
         PortalCommands::Add(add_args) => {
-            // `ivaldi://` URLs synthesize a portal directly (P2P has no
-            // owner/repo). Other inputs go through the parse_repo_spec
+            // `hub://` and `ivaldi://` URLs make a portal directly. Other inputs go through the parse_repo_spec
             // pipeline and preserve SSH origin in base_url for transport
             // dispatch.
             let mut portal = if let Some(p) = Portal::parse(&add_args.repo) {
@@ -130,6 +137,9 @@ pub(super) fn cmd_portal(args: PortalArgs, quiet: bool) -> Result<(), String> {
                     // reading that field would label every `ivaldi://` remote
                     // "github".
                     let kind = match p.transport() {
+                        crate::portal::Transport::Peer(url) if url.owner.is_some() => {
+                            "hub".to_string()
+                        }
                         crate::portal::Transport::Peer(_) => "ivaldi".to_string(),
                         crate::portal::Transport::Ssh(_) => "ssh".to_string(),
                         crate::portal::Transport::GenericHttps(_) => "git/https".to_string(),
@@ -396,11 +406,8 @@ pub(super) fn cmd_download(args: DownloadArgs, quiet: bool) -> Result<(), String
     // GitHub / GitLab in the loop. The scheme may be left off when the
     // address starts with a host (`hub.example.com/atmo/main`).
     if let Some(url) = crate::p2p::PeerUrl::detect(&args.repo) {
-        use crate::identity;
         use crate::known_peers::TofuPolicy;
-        let id_path =
-            identity::default_path().ok_or("could not resolve $HOME for ~/.ivaldi/identity")?;
-        let id = identity::Identity::load_or_create(&id_path).map_err(|e| e.to_string())?;
+        let id = load_identity()?;
         let default_dir = url.default_dir();
         let target_dir =
             std::path::PathBuf::from(args.directory.as_deref().unwrap_or(&default_dir));
@@ -416,7 +423,7 @@ pub(super) fn cmd_download(args: DownloadArgs, quiet: bool) -> Result<(), String
                 // Without the scheme, the address was read as Ivaldi's because
                 // it starts with a host. Say so: a Git server at that host
                 // needs its https:// URL instead.
-                if args.repo.trim().starts_with("ivaldi://") {
+                if args.repo.trim().contains("://") {
                     e.to_string()
                 } else {
                     format!(
@@ -428,6 +435,21 @@ pub(super) fn cmd_download(args: DownloadArgs, quiet: bool) -> Result<(), String
                     )
                 }
             })?;
+        // A hub address is enough to come back to, so the clone is ready to
+        // upload and sync.
+        if url.owner.is_some()
+            && let Some(portal) = Portal::parse(
+                &crate::p2p::PeerUrl {
+                    timeline: None,
+                    ..url.clone()
+                }
+                .to_url(),
+            )
+        {
+            PortalManager::new(&target_dir.join(".ivaldi"))
+                .add(&portal)
+                .map_err(|e| e.to_string())?;
+        }
         if !quiet {
             println!("Cloned {} → {}", url.to_url(), target_dir.display());
             println!(
@@ -701,16 +723,26 @@ pub(super) fn cmd_upload(args: UploadArgs, quiet: bool) -> Result<(), String> {
 
     // Peer-to-peer push — branch out before the GitHub auth check.
     if let Transport::Peer(peer_url) = portal.transport() {
-        use crate::identity;
         use crate::known_peers::TofuPolicy;
 
-        let id_path =
-            identity::default_path().ok_or("could not resolve $HOME for ~/.ivaldi/identity")?;
-        let id = identity::Identity::load_or_create(&id_path).map_err(|e| e.to_string())?;
+        let id = load_identity()?;
         let timeline = args
             .branch
             .clone()
             .unwrap_or_else(|| repo.current_timeline().unwrap_or_else(|_| "main".into()));
+        if peer_url.is_hosted() {
+            if args.force {
+                return Err(
+                    "a hub only ever moves a timeline forward, so --force does not apply. \
+                     Upload without it: seals you are missing are brought in first."
+                        .into(),
+                );
+            }
+            if args.tags {
+                eprintln!("warning: tags are not sent to a hub yet; only the timeline is uploaded");
+            }
+            return upload_to_hub(&peer_url, &id, &mut repo, &portal, &timeline, quiet);
+        }
         let summary = crate::p2p::push_to(&peer_url, &mut repo, &id, &timeline, TofuPolicy::Prompt)
             .map_err(|e| e.to_string())?;
         if !quiet {
@@ -837,16 +869,7 @@ pub(super) fn cmd_upload(args: UploadArgs, quiet: bool) -> Result<(), String> {
     })?;
 
     if let Some(integrated) = outcome.integrated.filter(|r| !r.no_changes && !quiet) {
-        println!(
-            "The remote had new seals; {} '{}' ({} file(s) updated).",
-            if integrated.was_fused {
-                "fused them into"
-            } else {
-                "fast-forwarded"
-            },
-            timeline,
-            integrated.added.len() + integrated.modified.len() + integrated.deleted.len()
-        );
+        report_integrated(&integrated, &timeline);
     }
     let Some(report) = outcome.report else {
         if !quiet {
@@ -888,6 +911,73 @@ pub(super) fn cmd_upload(args: UploadArgs, quiet: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn upload_to_hub(
+    url: &crate::p2p::PeerUrl,
+    identity: &crate::identity::Identity,
+    repo: &mut crate::repo::Repo,
+    portal: &Portal,
+    timeline: &str,
+    quiet: bool,
+) -> Result<(), String> {
+    use crate::sync::hub::{self, Landed};
+
+    let mut resolver = make_resolver(None);
+    let collisions = match resolver.as_deref_mut() {
+        Some(resolver) => crate::sync::Collisions::Ask(resolver),
+        None => crate::sync::Collisions::Refuse,
+    };
+    let remote = hub::Remote {
+        url,
+        identity,
+        tofu: crate::known_peers::TofuPolicy::Prompt,
+    };
+    let outcome = hub::upload(&remote, repo, timeline, collisions).map_err(|e| match e {
+        crate::sync::SyncError::Collisions(files) => format!(
+            "{}\n\nThen run 'ivaldi upload' again.",
+            unattended_collisions(&files)
+        ),
+        e => e.to_string(),
+    })?;
+
+    if let Some(integrated) = outcome.integrated.as_ref().filter(|_| !quiet) {
+        report_integrated(integrated, timeline);
+    }
+    let name = portal.to_string_repr();
+    match outcome.landed {
+        // Not gated on `quiet`: the hub's timeline is not where the user
+        // asked for it to be.
+        Landed::Waiting => println!(
+            "Uploaded to {name}, but its '{timeline}' has not moved: the hub is holding the \
+             push to be fused there."
+        ),
+        _ if quiet => {}
+        Landed::NothingToPush => println!("Nothing to push: {name} already has '{timeline}'."),
+        Landed::OnTimeline | Landed::Unconfirmed => {
+            println!("Uploaded timeline '{timeline}' to {name}.");
+            if let Some(pushed) = &outcome.pushed {
+                println!(
+                    "  {} seals, {} objects",
+                    pushed.leaves_sent, pushed.objects_sent
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn report_integrated(integrated: &crate::sync::SyncResult, timeline: &str) {
+    println!(
+        "The remote had new seals; {} '{}' ({} file(s) updated).",
+        if integrated.was_fused {
+            "fused them into"
+        } else {
+            "fast-forwarded"
+        },
+        timeline,
+        integrated.added.len() + integrated.modified.len() + integrated.deleted.len()
+    );
+}
+
 pub(super) fn cmd_scout(_args: ScoutArgs) -> Result<(), String> {
     use crate::github::GitHubClient;
     use crate::sync;
@@ -901,7 +991,18 @@ pub(super) fn cmd_scout(_args: ScoutArgs) -> Result<(), String> {
         .ok_or("no portal configured. Run 'ivaldi portal add owner/repo'.")?;
     follow_portal(&repo.ivaldi_dir, &mut portal, &client, false);
 
-    let branches = sync::scout_with_status(&client, &repo, &portal).map_err(|e| e.to_string())?;
+    let branches = match portal.transport() {
+        Transport::Peer(url) => sync::hub::scout(
+            &sync::hub::Remote {
+                url: &url,
+                identity: &load_identity()?,
+                tofu: crate::known_peers::TofuPolicy::Prompt,
+            },
+            &repo,
+        ),
+        _ => sync::scout_with_status(&client, &repo, &portal),
+    }
+    .map_err(|e| e.to_string())?;
 
     println!("Remote timelines available:");
     for branch in &branches {
@@ -932,7 +1033,16 @@ pub(super) fn cmd_harvest(args: HarvestArgs, quiet: bool) -> Result<(), String> 
 
     if args.timelines.is_empty() {
         // List available and prompt
-        let branches = sync::scout(&client, &portal).map_err(|e| e.to_string())?;
+        let branches = match portal.transport() {
+            Transport::Peer(url) => sync::hub::Remote {
+                url: &url,
+                identity: &load_identity()?,
+                tofu: crate::known_peers::TofuPolicy::Prompt,
+            }
+            .timelines(),
+            _ => sync::scout(&client, &portal),
+        }
+        .map_err(|e| e.to_string())?;
         println!("Available remote timelines:");
         for b in &branches {
             println!("  {}", b);
@@ -941,8 +1051,19 @@ pub(super) fn cmd_harvest(args: HarvestArgs, quiet: bool) -> Result<(), String> 
         return Ok(());
     }
 
-    let harvested =
-        sync::harvest(&client, &mut repo, &portal, &args.timelines).map_err(|e| e.to_string())?;
+    let harvested = match portal.transport() {
+        Transport::Peer(url) => sync::hub::harvest(
+            &sync::hub::Remote {
+                url: &url,
+                identity: &load_identity()?,
+                tofu: crate::known_peers::TofuPolicy::Prompt,
+            },
+            &mut repo,
+            &args.timelines,
+        ),
+        _ => sync::harvest(&client, &mut repo, &portal, &args.timelines),
+    }
+    .map_err(|e| e.to_string())?;
 
     let current = repo.current_timeline().map_err(|e| e.to_string())?;
     for sync::Harvested {
@@ -1059,16 +1180,31 @@ pub(super) fn cmd_sync(args: SyncArgs, quiet: bool) -> Result<(), String> {
         None => sync::Collisions::Refuse,
     };
 
-    let result = match sync::sync_timeline(
-        &client,
-        &mut repo,
-        &portal.owner,
-        &portal.repo,
-        &timeline,
-        &mut consent,
-        args.force,
-        collisions,
-    ) {
+    let synced = match portal.transport() {
+        Transport::Peer(url) => sync::hub::sync(
+            &sync::hub::Remote {
+                url: &url,
+                identity: &load_identity()?,
+                tofu: crate::known_peers::TofuPolicy::Prompt,
+            },
+            &mut repo,
+            &timeline,
+            &mut consent,
+            args.force,
+            collisions,
+        ),
+        _ => sync::sync_timeline(
+            &client,
+            &mut repo,
+            &portal.owner,
+            &portal.repo,
+            &timeline,
+            &mut consent,
+            args.force,
+            collisions,
+        ),
+    };
+    let result = match synced {
         Ok(result) => result,
         // Backing out of the questions is a clean outcome too.
         Err(sync::SyncError::Cancelled) => {

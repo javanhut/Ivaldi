@@ -63,10 +63,13 @@ appears at HTTPS / SSH boundaries.
 Authentication is **optional** for read operations on public repos
 (`download`, `scout`, `harvest` over HTTPS). SSH uses your system SSH
 agent. P2P uses each user's ed25519 identity. See [auth.md](auth.md),
-[ssh.md](ssh.md), and [p2p.md](p2p.md) for the per-transport details.
+[ssh.md](ssh.md), [p2p.md](p2p.md) and [hub.md](hub.md) for the per-transport
+details.
 
 ## Transport dispatch — `RemoteFetcher`
 
+`Transport::Peer` portals (`hub://` and `ivaldi://`) go to `sync::hub`, which
+has its own `scout`, `harvest`, `sync` and `upload`. For the Git transports,
 `scout`, `scout_with_status`, and `harvest` all take a `&Portal` and
 internally build a `RemoteFetcher` based on `portal.transport()`:
 
@@ -90,7 +93,8 @@ For `download` and `upload`, dispatch happens at the CLI layer
 |---|---|---|
 | `Https` | `sync::download` | `sync::upload` (git pack) |
 | `Ssh(target)` | `sync::download_ssh` | `SshClient::push_repo` (git pack) |
-| `Peer(url)` | `p2p::fetch_into` | `p2p::push_to` |
+| `Peer(url)` on a hub | `p2p::fetch_into` | `sync::hub::upload` |
+| `Peer(url)` to an `ivaldi serve` | `p2p::fetch_into` | `p2p::push_to` |
 
 ## Commands
 

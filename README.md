@@ -81,8 +81,9 @@ trying to do:
 - **Native BLAKE3 hashing.** Ivaldi uses BLAKE3 for native objects and
   history. The Git bridge detects SHA-1 and SHA-256 repositories automatically
   over HTTPS and SSH. No extra flags are needed.
-- **Three transports, zero flags.** GitHub/GitLab over HTTPS, any git host
-  over SSH, or direct peer-to-peer over `ivaldi://` — the same `upload` /
+- **Every transport, zero flags.** GitHub/GitLab over HTTPS, any git host
+  over SSH, a self-hosted hub over [`hub://`](docs/hub.md), or direct
+  peer-to-peer over `ivaldi://` — the same `upload` /
   `download` / `sync` commands, with the transport picked automatically
   from the URL.
 - **Git interoperability without lock-in.** Ivaldi preserves imported

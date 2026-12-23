@@ -3,6 +3,12 @@
 use super::*;
 
 pub(super) fn parse_repo_arg(arg: &str) -> Result<crate::portal::RepoSpec, String> {
+    // Valid hub addresses never get here; this one is missing something.
+    if arg.trim().starts_with(crate::p2p::HUB_SCHEME) {
+        return Err(format!(
+            "invalid hub address: '{arg}'\n  expected hub://<address>[:port]/<owner>/<repo>"
+        ));
+    }
     crate::portal::parse_repo_spec(arg).map_err(|e| {
         format!(
             "invalid repository: '{}' ({})\n  accepted formats:\n    owner/repo\n    https://github.com/owner/repo\n    git@github.com:owner/repo.git\n    github:owner/repo",

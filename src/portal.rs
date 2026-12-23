@@ -37,6 +37,21 @@ impl Portal {
         // requires owner/repo segments). Handle them up front — with or
         // without the scheme, when the address starts with a host.
         if let Some(peer) = crate::p2p::PeerUrl::detect(s) {
+            if let (Some(owner), Some(repo)) = (&peer.owner, &peer.repo) {
+                // Named by its address, so the same `owner/repo` on GitHub or
+                // on another hub stays a different portal.
+                let address = if peer.port == crate::p2p::DEFAULT_PORT {
+                    peer.host.clone()
+                } else {
+                    format!("{}:{}", peer.host, peer.port)
+                };
+                return Some(Self {
+                    owner: format!("{address}/{owner}"),
+                    repo: repo.clone(),
+                    platform: Platform::GitHub, // unused for this transport
+                    base_url: Some(peer.to_url()),
+                });
+            }
             // Stored with its scheme, so everything that reads `base_url`
             // back (`transport()`, the portal list) sees an ivaldi:// URL.
             let base_url = if s.trim().starts_with("ivaldi://") {
@@ -97,7 +112,11 @@ impl Portal {
     /// must be too — otherwise `Owner/Repo` and `owner/repo` would be treated
     /// as distinct portals, producing failed lookups and silent duplicates.
     pub fn matches_repr(&self, owner_repo: &str) -> bool {
-        self.to_string_repr().eq_ignore_ascii_case(owner_repo)
+        // A hub portal's name is its address without the scheme.
+        let name = owner_repo
+            .strip_prefix(crate::p2p::HUB_SCHEME)
+            .unwrap_or(owner_repo);
+        self.to_string_repr().eq_ignore_ascii_case(name)
     }
 
     /// Set the platform.
@@ -161,7 +180,7 @@ pub enum Transport {
     GenericHttps(String),
     /// Talk to a Git server over SSH using the resolved target.
     Ssh(crate::ssh_transport::SshTarget),
-    /// Ivaldi-native peer-to-peer over `ivaldi://`.
+    /// Ivaldi's own protocol: a peer (`ivaldi://`) or a hub (`hub://`).
     Peer(crate::p2p::PeerUrl),
 }
 
@@ -393,7 +412,14 @@ impl PortalManager {
                     "gitlab" => Platform::GitLab,
                     _ => Platform::GitHub,
                 };
-                if let Some(mut portal) = Portal::parse(parts[1]) {
+                // A hub portal's name reads as a scheme-less peer address, so
+                // it is rebuilt from the URL stored beside it.
+                if let Some(url) = parts
+                    .get(2)
+                    .filter(|url| url.starts_with(crate::p2p::HUB_SCHEME))
+                {
+                    portals.extend(Portal::parse(url));
+                } else if let Some(mut portal) = Portal::parse(parts[1]) {
                     portal.platform = platform;
                     if parts.len() >= 3 {
                         portal.base_url = Some(parts[2].to_string());
@@ -528,6 +554,32 @@ mod tests {
             Portal::parse("javanhut/IvaldiVCS").unwrap().transport(),
             Transport::Https
         ));
+    }
+
+    #[test]
+    fn hub_portals_survive_storage_and_do_not_clash_with_github() {
+        let (_dir, mgr) = setup();
+        let github = Portal::parse("raven/atmo").unwrap();
+        let hub = Portal::parse("hub://hub.example.com/raven/atmo").unwrap();
+        let other_port = Portal::parse("hub://hub.example.com:9500/raven/atmo").unwrap();
+        for portal in [&github, &hub, &other_port] {
+            assert!(mgr.add(portal).unwrap());
+        }
+        assert_eq!(mgr.list().unwrap(), [github, hub.clone(), other_port]);
+
+        // Findable by name or by the address it was added with.
+        for name in [
+            "hub.example.com/raven/atmo",
+            "hub://hub.example.com/raven/atmo",
+        ] {
+            assert_eq!(mgr.get(name).unwrap().as_ref(), Some(&hub));
+        }
+        match hub.transport() {
+            Transport::Peer(url) => assert_eq!(url.owner.as_deref(), Some("raven")),
+            other => panic!("{other:?}"),
+        }
+        assert!(mgr.remove("hub://hub.example.com/raven/atmo").unwrap());
+        assert_eq!(mgr.list().unwrap().len(), 2);
     }
 
     #[test]

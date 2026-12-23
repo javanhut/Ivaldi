@@ -21,6 +21,7 @@ use crate::repo::Repo;
 use crate::ssh_transport::SshClient;
 use crate::workspace::{Workspace, remove_worktree_file};
 
+pub mod hub;
 mod import;
 mod relocate;
 mod timeline_sync;
@@ -73,9 +74,8 @@ impl RemoteFetcher {
                     base_url: Some(url),
                 }
             }
-            // P2P portals can't be served by HTTPS scout/harvest/sync;
-            // those callers should branch on the portal first. Falling
-            // back to HTTPS gives a coherent error path.
+            // Peers and hubs speak Ivaldi's own protocol, not Git's: callers
+            // send those portals to the `hub` module first.
             Transport::Peer(_) | Transport::Https => RemoteFetcher::Https {
                 token: token.map(str::to_string),
                 base_url: None,
@@ -492,8 +492,9 @@ pub fn harvest(
             RemoteTimelineState::LocalOnly => eprintln!("  Local state: local only"),
         }
 
-        let (import, parked_on) = land_branch(repo, branch, |repo, onto| {
-            harvest_branch(&fetcher, repo, portal, branch, &mapping, onto)
+        let (import, parked_on) = land_branch(repo, &branch.name, |repo, onto| {
+            let import = harvest_branch(&fetcher, repo, portal, branch, &mapping, onto)?;
+            Ok((import, branch.sha1.clone()))
         })?;
         if import.commits_skipped > 0 {
             eprintln!(
@@ -513,21 +514,21 @@ pub fn harvest(
     Ok(harvested)
 }
 
-/// Run `import` for `branch` and land the result on the local timeline of the
-/// same name. The importer points the timeline it is given at the remote tip,
+/// Run `import` for a remote timeline and land the result on the local one of
+/// the same name. `import` also returns the remote's id for the tip. It points the timeline it is given at the remote tip,
 /// so an existing timeline is never handed to it directly: the seals go to a
 /// scratch timeline first and [`timeline_sync::land_harvest`] reconciles.
-fn land_branch(
+fn land_branch<T>(
     repo: &mut Repo,
-    branch: &RemoteBranch,
-    import: impl FnOnce(&mut Repo, &str) -> Result<ImportResult, SyncError>,
-) -> Result<(ImportResult, Option<String>), SyncError> {
-    if repo.get_timeline_head(&branch.name)?.is_none() {
-        return Ok((import(repo, &branch.name)?, None));
+    timeline: &str,
+    import: impl FnOnce(&mut Repo, &str) -> Result<(T, String), SyncError>,
+) -> Result<(T, Option<String>), SyncError> {
+    if repo.get_timeline_head(timeline)?.is_none() {
+        return Ok((import(repo, timeline)?.0, None));
     }
-    let scratch = timeline_sync::allocate_temp_timeline(repo, &branch.name)?;
-    let landed = import(repo, &scratch).and_then(|imported| {
-        let parked = timeline_sync::land_harvest(repo, &branch.name, &scratch, &branch.sha1)?;
+    let scratch = timeline_sync::allocate_temp_timeline(repo, timeline)?;
+    let landed = import(repo, &scratch).and_then(|(imported, tip)| {
+        let parked = timeline_sync::land_harvest(repo, timeline, &scratch, &tip)?;
         Ok((imported, parked))
     });
     if !matches!(&landed, Ok((_, Some(parked))) if *parked == scratch) {
@@ -840,6 +841,8 @@ pub enum SyncError {
     FsMerkle(#[from] crate::fsmerkle::FsMerkleError),
     #[error("remote mapping error: {0}")]
     Remote(#[from] crate::remote::RemoteError),
+    #[error(transparent)]
+    P2p(#[from] crate::p2p::P2pError),
     #[error("{0}")]
     Store(#[from] crate::store::StoreError),
     #[error("I/O error: {0}")]

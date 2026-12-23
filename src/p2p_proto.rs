@@ -39,7 +39,7 @@ pub const MISSING_SENDER_IDX: u64 = u64::MAX;
 pub struct Envelope {
     #[prost(
         oneof = "envelope::Msg",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"
     )]
     pub msg: Option<envelope::Msg>,
 }
@@ -77,6 +77,8 @@ pub mod envelope {
         PushInventory(super::PushInventory),
         #[prost(message, tag = "15")]
         PushMissing(super::PushMissing),
+        #[prost(message, tag = "16")]
+        ListSeals(super::ListSeals),
     }
 }
 
@@ -90,6 +92,25 @@ pub struct Hello {
     /// decodes to the same empty string. Additive: no version bump.
     #[prost(string, tag = "2")]
     pub repo: String,
+    /// Account the client believes owns `repo`, from a `hub://` address.
+    /// A hub refuses the connection when it is someone else's. Additive.
+    #[prost(string, tag = "3")]
+    pub owner: String,
+    /// Optional requests this side answers, see [`FEATURE_LIST_SEALS`].
+    /// A peer that predates features sends none. Additive.
+    #[prost(string, repeated, tag = "4")]
+    pub features: Vec<String>,
+}
+
+/// The peer answers [`ListSeals`]. An envelope kind a peer does not know ends
+/// the connection, so it is only sent to one that advertised this.
+pub const FEATURE_LIST_SEALS: &str = "list-seals";
+
+/// Ask for the seal records of a timeline without any file contents.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListSeals {
+    #[prost(string, tag = "1")]
+    pub timeline: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -235,9 +256,19 @@ fn pb_bundle(leaves: &[WireLeaf], blobs: &[WireBlob]) -> Bundle {
 pub fn encode(msg: &Message) -> Vec<u8> {
     use envelope::Msg as M;
     let m = match msg {
-        Message::Hello { version, repo } => M::Hello(Hello {
+        Message::Hello {
+            version,
+            repo,
+            owner,
+            features,
+        } => M::Hello(Hello {
             version: *version,
             repo: repo.clone(),
+            owner: owner.clone(),
+            features: features.clone(),
+        }),
+        Message::ListSeals { timeline } => M::ListSeals(ListSeals {
+            timeline: timeline.clone(),
         }),
         Message::ListTimelines => M::ListTimelines(ListTimelines {}),
         Message::Timelines { names } => M::Timelines(Timelines {
@@ -302,6 +333,11 @@ pub fn decode(bytes: &[u8]) -> Result<Message, String> {
         M::Hello(v) => Message::Hello {
             version: v.version,
             repo: v.repo,
+            owner: v.owner,
+            features: v.features,
+        },
+        M::ListSeals(v) => Message::ListSeals {
+            timeline: v.timeline,
         },
         M::ListTimelines(_) => Message::ListTimelines,
         M::Timelines(v) => Message::Timelines { names: v.names },
@@ -366,10 +402,17 @@ mod tests {
             Message::Hello {
                 version: 2,
                 repo: String::new(),
+                owner: String::new(),
+                features: Vec::new(),
             },
             Message::Hello {
                 version: 2,
                 repo: "atmosphere".into(),
+                owner: "raven".into(),
+                features: vec![FEATURE_LIST_SEALS.into()],
+            },
+            Message::ListSeals {
+                timeline: "main".into(),
             },
             Message::ListTimelines,
             Message::Timelines {
