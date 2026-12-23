@@ -162,12 +162,13 @@ More detail: [butterfly.md](butterfly.md).
 
 Ivaldi picks the right transport automatically from the URL on each
 command — there is no `--protocol` flag. The same `download` / `upload` /
-`scout` / `harvest` / `sync` invocations work for all three:
+`scout` / `harvest` / `sync` invocations work for all of them:
 
 | URL form | Transport | What runs |
 |---|---|---|
 | `owner/repo` · `https://github.com/owner/repo.git` · `github:owner/repo` | HTTPS | GitHub Smart-HTTP + REST API |
 | `git@host:owner/repo.git` · `ssh://git@host:port/owner/repo.git` | SSH | `ssh ... git-upload-pack/git-receive-pack`, identical wire to plain git |
+| `hub://host[:port]/owner/repo` | Hub | The same native protocol, against a hosted repository ([hub.md](hub.md)) |
 | `ivaldi://host:port[/timeline]` | Peer-to-peer | Ivaldi-native protocol over Noise XX (mutual ed25519 auth, ChaCha20-Poly1305) |
 
 ```bash
@@ -175,6 +176,7 @@ command — there is no `--protocol` flag. The same `download` / `upload` /
 ivaldi portal add owner/repo                          # GitHub HTTPS shorthand
 ivaldi portal add git@host.example.com:team/repo.git  # SSH (any host: github, gitlab, gitea, …)
 ivaldi portal add ivaldi://10.0.0.5:9418              # Peer-to-peer (no third-party host)
+ivaldi portal add hub://hub.example.com/raven/atmo    # A hub
 
 # Clone
 ivaldi download owner/repo                            # HTTPS (no auth for public repos)

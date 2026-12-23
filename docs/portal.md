@@ -27,6 +27,7 @@ All of these resolve to `owner=torvalds, repo=linux, platform=GitHub`:
 | URL with branch | `https://github.com/torvalds/linux/tree/master` |
 | **Self-hosted SSH** | `git@gitea.example.com:team/proj.git` |
 | **Self-hosted SSH w/ port** | `ssh://git@example.com:2222/team/proj.git` |
+| **Hub** | `hub://hub.example.com/raven/atmo` |
 | **Peer-to-peer** | `ivaldi://10.0.0.5:9418` |
 | **Peer-to-peer w/ timeline** | `ivaldi://alice.local:9418/main` |
 
@@ -35,7 +36,9 @@ GitLab variants (`gitlab.com` host, `gitlab:` prefix) resolve to
 self-hosted Gitea / Forgejo / GitLab CE — because the SSH transport
 doesn't need `platform` for routing. **`ivaldi://`** URLs synthesize a
 portal with `owner="peer", repo="<host>:<port>"`; the actual transport
-is decided by `Portal::transport()` at use time.
+is decided by `Portal::transport()` at use time. **`hub://`** portals are
+named by their address, `hub.example.com/raven/atmo`, so they never clash with
+a GitHub `raven/atmo`; lookups accept that name with or without `hub://`.
 
 The `/tree/<branch>` suffix on HTTPS URLs is captured as `branch_hint`
 and used by `ivaldi download` as the default branch to check out.
@@ -49,7 +52,7 @@ transport stack runs. Returns one of:
 |---|---|---|
 | `Transport::Https` (default) | shorthand / HTTPS URL / no `base_url` | `SmartHttpClient` + GitHub REST API |
 | `Transport::Ssh(SshTarget)` | `base_url` parses as a git SSH URL | `SshClient` (subprocess `ssh`) |
-| `Transport::Peer(PeerUrl)` | `base_url` parses as `ivaldi://` | Noise XX over TCP |
+| `Transport::Peer(PeerUrl)` | `base_url` parses as `ivaldi://` or `hub://` | Noise XX over TCP |
 
 Implementation: at parse time, SSH and `ivaldi://` inputs round-trip the
 *original URL* into `base_url`; HTTPS shorthands leave `base_url` as
@@ -66,6 +69,7 @@ ivaldi portal add https://github.com/torvalds/linux.git
 ivaldi portal add git@github.com:torvalds/linux.git    # SSH (system ssh agent)
 ivaldi portal add ssh://git@gitea.example.com:2222/team/proj.git  # self-hosted SSH
 ivaldi portal add ivaldi://10.0.0.5:9418               # peer-to-peer
+ivaldi portal add hub://hub.example.com/raven/atmo     # a repository on a hub
 
 ivaldi download https://github.com/rust-lang/book/tree/main
 #                                                  ^^^^^^^^ becomes the checked-out branch
@@ -138,14 +142,16 @@ github javanhut/IvaldiVCS
 gitlab team/project https://gitlab.internal.com
 github team/proj git@gitea.example.com:team/proj.git
 github peer/10.0.0.5:9418 ivaldi://10.0.0.5:9418
+github hub.example.com/raven/atmo hub://hub.example.com/raven/atmo
 ```
 
-(For `ivaldi://` portals, `platform` and the synthesized `owner/repo`
+(For `ivaldi://` and `hub://` portals, `platform` and the synthesized `owner/repo`
 are placeholders — only `base_url` is consulted.)
 
 ## Cross-references
 
 - [`docs/ssh.md`](ssh.md) — SSH transport (any git host).
 - [`docs/p2p.md`](p2p.md) — Ivaldi-native peer-to-peer.
+- [`docs/hub.md`](hub.md) — hosted repositories on a hub.
 - [`docs/sync.md`](sync.md) — `RemoteFetcher` enum that dispatches based
   on `portal.transport()`.

@@ -1,7 +1,6 @@
 //! Sync operations for Ivaldi VCS — download, upload, scout, harvest.
 //!
-//! Bridges Ivaldi's internal BLAKE3-based storage with GitHub's SHA1-based
-//! Git objects. SHA1 is used ONLY for API communication — never internally.
+//! Bridges Ivaldi's native BLAKE3 storage with SHA-1 and SHA-256 Git objects.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,9 +21,11 @@ use crate::repo::Repo;
 use crate::ssh_transport::SshClient;
 use crate::workspace::{Workspace, remove_worktree_file};
 
+pub mod hub;
 mod import;
 mod relocate;
 mod timeline_sync;
+mod upload;
 
 pub use import::{ImportResult, import_full_history, parse_iso8601_to_unix};
 pub use relocate::{PortalRelocation, refresh_portal};
@@ -32,6 +33,7 @@ pub(crate) use timeline_sync::{
     CheckoutJournal, SYNC_CHECKOUT, SYNC_CHECKOUT_PENDING, finish_interrupted_checkout,
 };
 pub use timeline_sync::{SyncResult, sync_timeline};
+pub use upload::{UploadOutcome, upload};
 
 pub use crate::resolve::Collisions;
 
@@ -72,9 +74,8 @@ impl RemoteFetcher {
                     base_url: Some(url),
                 }
             }
-            // P2P portals can't be served by HTTPS scout/harvest/sync;
-            // those callers should branch on the portal first. Falling
-            // back to HTTPS gives a coherent error path.
+            // Peers and hubs speak Ivaldi's own protocol, not Git's: callers
+            // send those portals to the `hub` module first.
             Transport::Peer(_) | Transport::Https => RemoteFetcher::Https {
                 token: token.map(str::to_string),
                 base_url: None,
@@ -441,7 +442,21 @@ pub fn scout_with_status(
         .collect())
 }
 
+/// One timeline brought in by [`harvest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Harvested {
+    pub timeline: String,
+    /// Set when the local timeline has seals the remote lacks and vice versa:
+    /// the local timeline was left alone and the remote seals are on this
+    /// scratch timeline, ready to be fused.
+    pub parked_on: Option<String>,
+}
+
 /// Harvest — bring specific remote branches into local timelines.
+///
+/// A timeline that already exists locally only ever moves forward. Local
+/// seals the remote does not have are never dropped from it; see
+/// [`Harvested::parked_on`].
 ///
 /// Only what is missing is transferred: the seals already held are offered
 /// to the server as `have`s, and a branch whose tip is already sealed here
@@ -451,7 +466,7 @@ pub fn harvest(
     repo: &mut Repo,
     portal: &Portal,
     timeline_names: &[String],
-) -> Result<Vec<String>, SyncError> {
+) -> Result<Vec<Harvested>, SyncError> {
     let fetcher = RemoteFetcher::for_portal(portal, client.token());
     let branches = fetcher.list_branch_refs(&portal.owner, &portal.repo)?;
 
@@ -477,7 +492,10 @@ pub fn harvest(
             RemoteTimelineState::LocalOnly => eprintln!("  Local state: local only"),
         }
 
-        let import = harvest_branch(&fetcher, repo, portal, branch, &mapping)?;
+        let (import, parked_on) = land_branch(repo, &branch.name, |repo, onto| {
+            let import = harvest_branch(&fetcher, repo, portal, branch, &mapping, onto)?;
+            Ok((import, branch.sha1.clone()))
+        })?;
         if import.commits_skipped > 0 {
             eprintln!(
                 "  {} new commits imported ({} already present)",
@@ -487,19 +505,47 @@ pub fn harvest(
             eprintln!("  {} commits imported", import.commits_imported);
         }
 
-        harvested.push(target_name.clone());
+        harvested.push(Harvested {
+            timeline: target_name.clone(),
+            parked_on,
+        });
     }
 
     Ok(harvested)
 }
 
-/// Fetch and import one branch, transferring as little as possible.
+/// Run `import` for a remote timeline and land the result on the local one of
+/// the same name. `import` also returns the remote's id for the tip. It points the timeline it is given at the remote tip,
+/// so an existing timeline is never handed to it directly: the seals go to a
+/// scratch timeline first and [`timeline_sync::land_harvest`] reconciles.
+fn land_branch<T>(
+    repo: &mut Repo,
+    timeline: &str,
+    import: impl FnOnce(&mut Repo, &str) -> Result<(T, String), SyncError>,
+) -> Result<(T, Option<String>), SyncError> {
+    if repo.get_timeline_head(timeline)?.is_none() {
+        return Ok((import(repo, timeline)?.0, None));
+    }
+    let scratch = timeline_sync::allocate_temp_timeline(repo, timeline)?;
+    let landed = import(repo, &scratch).and_then(|(imported, tip)| {
+        let parked = timeline_sync::land_harvest(repo, timeline, &scratch, &tip)?;
+        Ok((imported, parked))
+    });
+    if !matches!(&landed, Ok((_, Some(parked))) if *parked == scratch) {
+        timeline_sync::cleanup_temp_timeline(repo, &scratch);
+    }
+    landed
+}
+
+/// Fetch one branch and import it onto the local timeline `onto`,
+/// transferring as little as possible.
 fn harvest_branch(
     fetcher: &RemoteFetcher,
     repo: &mut Repo,
     portal: &Portal,
     branch: &RemoteBranch,
     mapping: &HashMapping,
+    onto: &str,
 ) -> Result<ImportResult, SyncError> {
     let local = local_git_history(repo, mapping);
 
@@ -508,7 +554,7 @@ fn harvest_branch(
     // timeline at that seal.
     if local.sealed.contains(&branch.sha1) {
         let nothing = FetchResult {
-            branch: branch.name.clone(),
+            branch: onto.to_string(),
             head_sha: branch.sha1.clone(),
             refs: Vec::new(),
             objects: Default::default(),
@@ -519,13 +565,14 @@ fn harvest_branch(
     }
 
     let negotiated = !local.negotiation.is_empty();
-    let fetch = fetcher.fetch_repo(
+    let mut fetch = fetcher.fetch_repo(
         &portal.owner,
         &portal.repo,
         Some(&branch.name),
         &repo.ivaldi_dir,
         local.negotiation,
     )?;
+    fetch.branch = onto.to_string();
     match git_remote::import_fetch_result(repo, &fetch) {
         // Our haves promised objects the local store turned out not to hold
         // (pruned by gc, or sealed by a build that didn't record them). The
@@ -537,13 +584,14 @@ fn harvest_branch(
                 kind, sha
             ));
             drop(fetch);
-            let full = fetcher.fetch_repo(
+            let mut full = fetcher.fetch_repo(
                 &portal.owner,
                 &portal.repo,
                 Some(&branch.name),
                 &repo.ivaldi_dir,
                 Negotiation::default(),
             )?;
+            full.branch = onto.to_string();
             Ok(git_remote::import_fetch_result(repo, &full)?)
         }
         other => Ok(other?),
@@ -561,16 +609,9 @@ struct LocalGitHistory {
 /// newest to oldest, so that if the have list is capped it keeps the commits
 /// most likely to be the fork point.
 ///
-/// Imported seals carry their id as authenticated `git.sha1` metadata;
+/// Imported seals carry their id as authenticated Git identity metadata;
 /// natively sealed, uploaded ones are known through the mapping.
 fn local_git_history(repo: &Repo, mapping: &HashMapping) -> LocalGitHistory {
-    let git_sha = |leaf: &crate::leaf::Leaf| -> Option<String> {
-        leaf.meta
-            .get("git.sha1")
-            .cloned()
-            .or_else(|| mapping.get_sha1(leaf.hash()).map(str::to_string))
-    };
-
     let mut haves = Vec::new();
     let mut shallow = Vec::new();
     let mut sealed = std::collections::HashSet::new();
@@ -584,18 +625,21 @@ fn local_git_history(repo: &Repo, mapping: &HashMapping) -> LocalGitHistory {
         let Ok(Some(leaf)) = repo.get_leaf(idx) else {
             continue;
         };
-        let Some(sha) = git_sha(&leaf) else {
-            continue;
+        let hash = leaf.hash();
+        let ids = match crate::remote::imported_id(&leaf) {
+            Some(id) => [Some(id.as_str()), None],
+            None => [mapping.get_git_id(hash, 40), mapping.get_git_id(hash, 64)],
         };
-        if !sealed.insert(sha.clone()) {
-            continue;
+        for sha in ids.into_iter().flatten() {
+            if !sealed.insert(sha.to_owned()) {
+                continue;
+            }
+            // The server must stop at truncated history boundaries.
+            if leaf.meta.contains_key("git.shallow") {
+                shallow.push(sha.to_owned());
+            }
+            haves.push(sha.to_owned());
         }
-        // The server must not assume we hold what lies behind a truncated
-        // clone's boundary.
-        if leaf.meta.contains_key("git.shallow") {
-            shallow.push(sha.clone());
-        }
-        haves.push(sha);
     }
 
     LocalGitHistory {
@@ -616,7 +660,7 @@ fn timeline_sync_state(
         return RemoteTimelineState::LocalOnly;
     };
 
-    match mapping.get_sha1(head_leaf.hash()) {
+    match mapping.get_git_id(head_leaf.hash(), branch.sha1.len()) {
         Some(sha) if sha == branch.sha1 => RemoteTimelineState::UpToDate,
         Some(_) => RemoteTimelineState::OutOfSync,
         None => RemoteTimelineState::LocalOnly,
@@ -797,6 +841,8 @@ pub enum SyncError {
     FsMerkle(#[from] crate::fsmerkle::FsMerkleError),
     #[error("remote mapping error: {0}")]
     Remote(#[from] crate::remote::RemoteError),
+    #[error(transparent)]
+    P2p(#[from] crate::p2p::P2pError),
     #[error("{0}")]
     Store(#[from] crate::store::StoreError),
     #[error("I/O error: {0}")]

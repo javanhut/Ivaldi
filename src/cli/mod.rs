@@ -897,7 +897,7 @@ pub struct PortalListArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct PortalAddArgs {
-    /// Repository in owner/repo format
+    /// Repository: owner/repo, a Git URL, hub://address/owner/repo or ivaldi://address
     pub repo: String,
 
     /// Use GitLab instead of GitHub
@@ -975,7 +975,7 @@ pub struct AuthLogoutArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct DownloadArgs {
-    /// Repository (owner/repo or URL)
+    /// Repository: owner/repo, a Git URL, hub://address/owner/repo or ivaldi://address
     pub repo: String,
 
     /// Target directory

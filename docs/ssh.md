@@ -72,7 +72,7 @@ Error: ssh: Permission denied (publickey).
    client  ───────────────────────►  server (git-receive-pack)
    <command pkt-line>\0report-status agent=ivaldi/0.1.0\n
    0000  (flush)
-   <packfile bytes — git v2 format with SHA-1 trailer>
+   <packfile bytes — git v2 format with SHA-1 or SHA-256 trailer>
 
                     ssh stdout
    client  ◄───────────────────────  server
@@ -96,7 +96,7 @@ The Ivaldi → git translation is in `src/git_export.rs`. For each push:
 1. Read the server's ref advertisement; map its tips into the local DAG and
    expand them through locally verified ancestors.
 2. Walk back from the local timeline head along `prev_idx + merge_idxs`,
-   collecting every leaf whose mapped git SHA-1 is **not** reachable from an
+   collecting every leaf whose mapped Git ID is **not** reachable from an
    advertised tip. (This is per-server, not global — we don't skip a leaf
    just because it was seen on some other portal.)
 3. For each unmapped leaf:
@@ -106,7 +106,7 @@ The Ivaldi → git translation is in `src/git_export.rs`. For each push:
    - Mint git commit canonical bytes from leaf fields. For leaves
      originally imported from git, the `git.committer` /
      `git.committer_time` / `git.author_tz` meta keys carry the original
-     identity verbatim, producing SHA-1-identical output.
+     identity verbatim, producing the same Git ID.
 4. Compress independent objects in parallel and pack the incremental object
    set with `src/git_pack_writer.rs` (v2, no deltas).
 
@@ -115,7 +115,7 @@ Convenient invariants from Ivaldi's storage:
 - Ivaldi blob CAS bytes are *literally* git blob canonical form
   (`blob <size>\0<content>`). No translation needed beyond stripping the
   envelope to get the body for packing.
-- Ivaldi tree-node hashes (BLAKE3) and git tree-node SHA-1s are independent —
+- Ivaldi tree-node hashes (BLAKE3) and Git tree IDs are independent —
   we recompute when translating, but the underlying file content is
   shared.
 

@@ -60,6 +60,9 @@ use crate::peers::PeerStore;
 /// Default port for `ivaldi serve` / `ivaldi://host` URLs.
 pub const DEFAULT_PORT: u16 = 9418;
 
+/// Scheme of an address on a hub: `hub://address[:port]/owner/repo[/timeline]`.
+pub const HUB_SCHEME: &str = "hub://";
+
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// Noise prologue — both sides must agree or the handshake itself fails, so
 /// a v1 (JSON-frame) peer can never half-connect to a v2 (protobuf) peer.
@@ -91,10 +94,17 @@ const MAX_WIRE_BLOB: u64 = 1024 * 1024 * 1024;
 /// One path segment stays the timeline, so every `ivaldi serve` URL written
 /// before hubs existed keeps meaning exactly what it meant. A second segment
 /// is what promotes the first to a repo name.
+///
+/// A hub has its own scheme, which always names the owner and the repo and so
+/// has no ambiguity to resolve:
+/// - `hub://hub.example.com/raven/atmo`       → `atmo`, owned by `raven`
+/// - `hub://hub.example.com/raven/atmo/main`  → its timeline `main`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerUrl {
     pub host: String,
     pub port: u16,
+    /// Account that owns `repo`. Set exactly when this is a `hub://` address.
+    pub owner: Option<String>,
     /// Hosted repo to open. `None` for a single-repo peer.
     pub repo: Option<String>,
     pub timeline: Option<String>,
@@ -102,6 +112,9 @@ pub struct PeerUrl {
 
 impl PeerUrl {
     pub fn parse(url: &str) -> Option<Self> {
+        if let Some(rest) = url.strip_prefix(HUB_SCHEME) {
+            return Self::parse_hub(rest);
+        }
         let rest = url.strip_prefix("ivaldi://")?;
         let (hostport, repo, timeline) = match rest.split_once('/') {
             Some((hp, path)) => {
@@ -132,25 +145,46 @@ impl PeerUrl {
             }
             None => (rest, None, None),
         };
-        if hostport.is_empty() {
-            return None;
-        }
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => {
-                let port = p.parse::<u16>().ok()?;
-                (h.to_string(), port)
-            }
-            None => (hostport.to_string(), DEFAULT_PORT),
-        };
-        if host.is_empty() {
-            return None;
-        }
+        let (host, port) = split_host_port(hostport)?;
         Some(Self {
             host,
             port,
+            owner: None,
             repo,
             timeline,
         })
+    }
+
+    /// `address[:port]/owner/repo[/timeline]`, the part after `hub://`.
+    fn parse_hub(rest: &str) -> Option<Self> {
+        if rest.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut parts = rest.trim_end_matches('/').splitn(4, '/');
+        let (host, port) = split_host_port(parts.next()?)?;
+        let owner = parts.next().filter(|s| !s.is_empty())?;
+        let repo = parts.next().filter(|s| !s.is_empty())?;
+        let timeline = match parts.next() {
+            Some(t) => {
+                crate::refname::validate_timeline_name(t).ok()?;
+                Some(t.to_string())
+            }
+            None => None,
+        };
+        Some(Self {
+            host,
+            port,
+            owner: Some(owner.to_string()),
+            repo: Some(repo.to_string()),
+            timeline,
+        })
+    }
+
+    /// Whether this addresses a repository on a hub, where a push moves the
+    /// timeline it names, rather than a peer's `ivaldi serve`, where it lands
+    /// under `peers/` for that person to fuse.
+    pub fn is_hosted(&self) -> bool {
+        self.repo.is_some()
     }
 
     /// Read an address a person typed: `ivaldi://…`, or the same thing with
@@ -165,7 +199,7 @@ impl PeerUrl {
     /// `github.com/…` and `gitlab.com/…`.
     pub fn detect(input: &str) -> Option<Self> {
         let raw = input.trim();
-        if raw.starts_with("ivaldi://") {
+        if raw.starts_with("ivaldi://") || raw.starts_with(HUB_SCHEME) {
             return Self::parse(raw);
         }
         if raw.is_empty()
@@ -221,6 +255,17 @@ impl PeerUrl {
     ///
     /// [`detect`]: Self::detect
     pub fn to_url(&self) -> String {
+        if let (Some(owner), Some(repo)) = (&self.owner, &self.repo) {
+            let mut url = format!("{HUB_SCHEME}{}", self.host);
+            if self.port != DEFAULT_PORT {
+                url.push_str(&format!(":{}", self.port));
+            }
+            url.push_str(&format!("/{owner}/{repo}"));
+            if let Some(t) = &self.timeline {
+                url.push_str(&format!("/{t}"));
+            }
+            return url;
+        }
         let mut url = format!("ivaldi://{}:{}", self.host, self.port);
         match (&self.repo, &self.timeline) {
             (Some(r), Some(t)) => url.push_str(&format!("/{}/{}", r, t)),
@@ -234,6 +279,15 @@ impl PeerUrl {
     pub fn socket_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+}
+
+/// `host[:port]`, defaulting the port.
+fn split_host_port(hostport: &str) -> Option<(String, u16)> {
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (hostport, DEFAULT_PORT),
+    };
+    (!host.is_empty()).then(|| (host.to_string(), port))
 }
 
 /// One serialized leaf: its canonical bytes plus the sender-local MMR index
@@ -276,12 +330,25 @@ pub enum Message {
     /// `repo` names which hosted repository the initiator wants. Empty from
     /// a responder, and empty from any client addressing a single-repo
     /// `ivaldi serve` — only a hub with several repos on one port needs it.
-    Hello { version: u32, repo: String },
+    /// `owner` is who the client expects that repo to belong to (empty when
+    /// it did not say), and `features` the optional requests a side answers.
+    Hello {
+        version: u32,
+        repo: String,
+        owner: String,
+        features: Vec<String>,
+    },
 
     /// Client → server: list local timelines.
     ListTimelines,
     /// Server → client: response to `ListTimelines`.
     Timelines { names: Vec<String> },
+
+    /// Client → server: list the seals of `timeline`, oldest first, without
+    /// their objects. Answered by `Bundle`s of leaves and a `Done`. Lets the
+    /// client work out which seals it lacks before asking for contents. Only
+    /// for a peer advertising [`crate::p2p_proto::FEATURE_LIST_SEALS`].
+    ListSeals { timeline: String },
 
     /// Client → server: send everything reachable from `timeline`. The
     /// optional `have` list lets the client say "I already have these
@@ -407,6 +474,11 @@ pub struct Channel {
     /// Repo the peer named in its `Hello`. Empty unless the peer is a client
     /// addressing a specific repo on a multi-repo host.
     pub remote_repo: String,
+    /// Account the client expects to own `remote_repo`. Empty when it did not
+    /// say. A hub should refuse a mismatch the way it refuses an unknown repo.
+    pub remote_owner: String,
+    /// Optional requests the peer said it answers.
+    pub remote_features: Vec<String>,
 }
 
 impl Channel {
@@ -424,6 +496,15 @@ impl Channel {
         identity: &Identity,
         repo: &str,
     ) -> Result<Self, P2pError> {
+        Self::connect_as(addr, identity, repo, "")
+    }
+
+    fn connect_as(
+        addr: impl ToSocketAddrs,
+        identity: &Identity,
+        repo: &str,
+        owner: &str,
+    ) -> Result<Self, P2pError> {
         let stream = TcpStream::connect(addr)?;
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         stream.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -434,8 +515,10 @@ impl Channel {
             noise,
             remote_static,
             remote_repo: String::new(),
+            remote_owner: String::new(),
+            remote_features: Vec::new(),
         };
-        chan.exchange_hello(repo)?;
+        chan.exchange_hello(repo, owner)?;
         Ok(chan)
     }
 
@@ -451,8 +534,10 @@ impl Channel {
             noise,
             remote_static,
             remote_repo: String::new(),
+            remote_owner: String::new(),
+            remote_features: Vec::new(),
         };
-        chan.exchange_hello("")?;
+        chan.exchange_hello("", "")?;
         Ok(chan)
     }
 
@@ -460,18 +545,24 @@ impl Channel {
     /// after the handshake. The Noise prologue already guarantees both peers
     /// speak the protobuf framing; this catches in-era version drift with an
     /// actionable error instead of a mid-stream decode failure.
-    fn exchange_hello(&mut self, repo: &str) -> Result<(), P2pError> {
+    fn exchange_hello(&mut self, repo: &str, owner: &str) -> Result<(), P2pError> {
         let version = crate::p2p_proto::PROTOCOL_VERSION;
         self.send(&Message::Hello {
             version,
             repo: repo.to_string(),
+            owner: owner.to_string(),
+            features: vec![crate::p2p_proto::FEATURE_LIST_SEALS.to_string()],
         })?;
         match self.recv()? {
             Message::Hello {
                 version: v,
                 repo: r,
+                owner,
+                features,
             } if v == version => {
                 self.remote_repo = r;
+                self.remote_owner = owner;
+                self.remote_features = features;
                 Ok(())
             }
             Message::Hello { version: v, .. } => Err(P2pError::Protocol(format!(
@@ -869,6 +960,9 @@ pub fn serve_connection(
                     .map(|(n, _)| n)
                     .collect();
                 chan.send(&Message::Timelines { names })?;
+            }
+            Message::ListSeals { timeline } => {
+                serve_list_seals(repo, chan, &timeline)?;
             }
             Message::WantTimeline { timeline, have } => {
                 serve_want(repo, chan, &timeline, &have)?;
@@ -1268,6 +1362,34 @@ impl LeafLander {
             })
     }
 
+    /// The remote's hashes for the seals held here that its walk from the tip
+    /// has to stop at: the tip itself, or known parents of unknown seals.
+    fn frontier(&self, listed: &Received) -> Result<Vec<String>, P2pError> {
+        let mut stops = BTreeSet::new();
+        let mut hash_of = std::collections::BTreeMap::new();
+        for wl in &listed.leaves {
+            let known = self.sender_to_local.contains_key(&wl.sender_idx);
+            let hash = B3Hash::digest(&wl.canonical).to_hex();
+            if known && hash == listed.head_b3_hex {
+                stops.insert(wl.sender_idx);
+            }
+            hash_of.insert(wl.sender_idx, hash);
+            if !known {
+                let leaf = crate::leaf::parse_leaf(&wl.canonical)
+                    .map_err(|e| P2pError::Protocol(e.to_string()))?;
+                stops.extend(
+                    leaf.all_parents()
+                        .into_iter()
+                        .filter(|p| self.sender_to_local.contains_key(p)),
+                );
+            }
+        }
+        Ok(stops
+            .iter()
+            .filter_map(|idx| hash_of.get(idx).cloned())
+            .collect())
+    }
+
     fn local_idx_for_wire_hash(&self, wire_hash_hex: &str) -> Option<u64> {
         self.local_by_wire_hash.get(wire_hash_hex).copied()
     }
@@ -1277,72 +1399,129 @@ impl LeafLander {
     }
 }
 
+/// Head of `timeline`, or `None` after telling the client why there is none.
+fn wanted_head(
+    repo: &crate::repo::Repo,
+    chan: &mut dyn MessageChannel,
+    timeline: &str,
+) -> Result<Option<u64>, P2pError> {
+    if let Some(head) = repo
+        .get_timeline_head(timeline)
+        .map_err(|e| P2pError::Protocol(e.to_string()))?
+    {
+        return Ok(Some(head));
+    }
+    // Say so on the wire rather than dropping the connection. Bailing
+    // here leaves the client reading a closed socket and reporting
+    // "failed to fill whole buffer", which describes our behaviour
+    // instead of their problem — and a freshly forged repository is
+    // the most likely way to arrive here.
+    let known = repo
+        .list_timelines()
+        .map_err(|e| P2pError::Protocol(e.to_string()))?;
+    let message = if known.is_empty() {
+        "this repository is empty — nothing has been sealed on it yet".to_string()
+    } else {
+        format!(
+            "no timeline '{}' here; this repository has: {}",
+            timeline,
+            known
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    chan.send(&Message::Error { message })?;
+    Ok(None)
+}
+
+/// Leaves reachable from `head`, oldest first, not walking past any whose hash
+/// is in `have`. The second value is the leaves the walk stopped at.
+///
+/// Ascending MMR index is a valid topological order (`commit_raw` enforces
+/// parent < child index), so every parent precedes any leaf referencing it and
+/// the receiver's sender→local remap can resolve parents as they arrive.
+fn reachable_leaves(
+    repo: &crate::repo::Repo,
+    head: u64,
+    have: &BTreeSet<String>,
+) -> Result<(LeavesByIndex, LeavesByIndex), P2pError> {
+    let mut wanted = LeavesByIndex::new();
+    let mut held = LeavesByIndex::new();
+    let mut queue = vec![head];
+    while let Some(idx) = queue.pop() {
+        if wanted.contains_key(&idx) || held.contains_key(&idx) {
+            continue;
+        }
+        let leaf = repo
+            .get_leaf(idx)
+            .map_err(|e| P2pError::Protocol(e.to_string()))?
+            .ok_or_else(|| P2pError::Protocol(format!("leaf {} vanished", idx)))?;
+        if have.contains(&leaf.hash().to_hex()) {
+            held.insert(idx, leaf);
+        } else {
+            queue.extend(leaf.all_parents());
+            wanted.insert(idx, leaf);
+        }
+    }
+    Ok((wanted, held))
+}
+
+type LeavesByIndex = std::collections::BTreeMap<u64, crate::leaf::Leaf>;
+
+/// Send `leaves` in bounded bundles, then `Done` naming `head`'s hash.
+fn send_leaves_and_done(
+    repo: &crate::repo::Repo,
+    chan: &mut dyn MessageChannel,
+    head: u64,
+    leaves: &LeavesByIndex,
+) -> Result<(), P2pError> {
+    let wire: Vec<WireLeaf> = leaves
+        .iter()
+        .map(|(&idx, leaf)| WireLeaf {
+            canonical: leaf.canonical_bytes(),
+            sender_idx: idx,
+        })
+        .collect();
+    for batch in wire.chunks(1024) {
+        chan.send(&Message::Bundle {
+            leaves: batch.to_vec(),
+            blobs: Vec::new(),
+        })?;
+    }
+    let head_leaf = repo
+        .get_leaf(head)
+        .map_err(|e| P2pError::Protocol(e.to_string()))?
+        .ok_or_else(|| P2pError::Protocol("head leaf vanished".into()))?;
+    chan.send(&Message::Done {
+        head_b3_hex: head_leaf.hash().to_hex(),
+    })
+}
+
+fn serve_list_seals(
+    repo: &crate::repo::Repo,
+    chan: &mut dyn MessageChannel,
+    timeline: &str,
+) -> Result<(), P2pError> {
+    let Some(head) = wanted_head(repo, chan, timeline)? else {
+        return Ok(());
+    };
+    let (leaves, _) = reachable_leaves(repo, head, &BTreeSet::new())?;
+    send_leaves_and_done(repo, chan, head, &leaves)
+}
+
 fn serve_want(
     repo: &mut crate::repo::Repo,
     chan: &mut dyn MessageChannel,
     timeline: &str,
     have: &[String],
 ) -> Result<(), P2pError> {
-    let head = match repo
-        .get_timeline_head(timeline)
-        .map_err(|e| P2pError::Protocol(e.to_string()))?
-    {
-        Some(h) => h,
-        None => {
-            // Say so on the wire rather than dropping the connection. Bailing
-            // here leaves the client reading a closed socket and reporting
-            // "failed to fill whole buffer", which describes our behaviour
-            // instead of their problem — and a freshly forged repository is
-            // the most likely way to arrive here.
-            let known = repo
-                .list_timelines()
-                .map_err(|e| P2pError::Protocol(e.to_string()))?;
-            let message = if known.is_empty() {
-                "this repository is empty — nothing has been sealed on it yet".to_string()
-            } else {
-                format!(
-                    "no timeline '{}' here; this repository has: {}",
-                    timeline,
-                    known
-                        .iter()
-                        .map(|(n, _)| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            chan.send(&Message::Error { message })?;
-            return Ok(());
-        }
+    let Some(head) = wanted_head(repo, chan, timeline)? else {
+        return Ok(());
     };
+    let (leaves, held) = reachable_leaves(repo, head, &have.iter().cloned().collect())?;
 
-    // Walk the linear chain (prev_idx + merge parents) from head back, stopping
-    // at any leaf whose blake3 the client already has.
-    let have_set: BTreeSet<String> = have.iter().cloned().collect();
-    let mut to_send_idx: Vec<u64> = Vec::new();
-    let mut visited: BTreeSet<u64> = BTreeSet::new();
-    let mut q: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
-    q.push_back(head);
-    while let Some(idx) = q.pop_front() {
-        if !visited.insert(idx) {
-            continue;
-        }
-        let leaf = match repo
-            .get_leaf(idx)
-            .map_err(|e| P2pError::Protocol(e.to_string()))?
-        {
-            Some(l) => l,
-            None => continue,
-        };
-        if have_set.contains(&hex::encode(leaf.hash().as_bytes())) {
-            continue;
-        }
-        to_send_idx.push(idx);
-        for p in leaf.all_parents() {
-            q.push_back(p);
-        }
-    }
-
-    // Walk the head leaf's tree to collect every reachable blob hash.
     use crate::cas::FileCas;
     use crate::fsmerkle::FsStore;
     let cas = FileCas::new(repo.ivaldi_dir.join("objects"))
@@ -1353,58 +1532,25 @@ fn serve_want(
     // materialize: blobs *and* tree-node bytes (addressed by their own
     // hash). Both go through the same `WireBlob` channel — they're just
     // hash → bytes pairs from CAS's point of view.
-    let mut object_hashes: BTreeSet<B3Hash> = BTreeSet::new();
-    let mut tree_visited: BTreeSet<B3Hash> = BTreeSet::new();
-    for &idx in &to_send_idx {
-        if let Some(leaf) = repo
-            .get_leaf(idx)
-            .map_err(|e| P2pError::Protocol(e.to_string()))?
-        {
-            collect_objects_from_tree(
-                &store,
-                leaf.tree_root,
-                &mut tree_visited,
-                &mut object_hashes,
-            )
-            .map_err(|e| P2pError::Protocol(e.to_string()))?;
+    let collect = |leaves: &LeavesByIndex| -> Result<BTreeSet<B3Hash>, P2pError> {
+        let mut objects = BTreeSet::new();
+        let mut seen_trees = BTreeSet::new();
+        for leaf in leaves.values() {
+            collect_objects_from_tree(&store, leaf.tree_root, &mut seen_trees, &mut objects)
+                .map_err(|e| P2pError::Protocol(e.to_string()))?;
         }
-    }
-
-    // Send leaves oldest → newest. Ascending MMR index is a valid
-    // topological order (commit_raw enforces parent < child index), so every
-    // parent is on the wire before any leaf that references it — the
-    // receiver's sender→local remap can then resolve parents as they arrive.
-    to_send_idx.sort_unstable();
-    let mut leaves: Vec<WireLeaf> = Vec::with_capacity(to_send_idx.len());
-    for &idx in to_send_idx.iter() {
-        let leaf = repo
-            .get_leaf(idx)
-            .map_err(|e| P2pError::Protocol(e.to_string()))?
-            .ok_or_else(|| P2pError::Protocol(format!("leaf {} vanished", idx)))?;
-        leaves.push(WireLeaf {
-            canonical: leaf.canonical_bytes(),
-            sender_idx: idx,
-        });
-    }
-
-    let head_leaf = repo
-        .get_leaf(head)
-        .map_err(|e| P2pError::Protocol(e.to_string()))?
-        .ok_or_else(|| P2pError::Protocol("head leaf vanished".into()))?;
-    let head_hex = hex::encode(head_leaf.hash().as_bytes());
+        Ok(objects)
+    };
+    // A client that has a seal has its files, so one new seal costs the files
+    // it changed, not the whole tree.
+    let held_objects = collect(&held)?;
+    let mut objects = collect(&leaves)?;
+    objects.retain(|hash| !held_objects.contains(hash));
 
     // Objects first, then leaves: the receiver lands each leaf durably as it
     // arrives, so every tree/blob a leaf references must already be present.
-    send_objects(chan, &cas, &object_hashes, false)?;
-    chan.send(&Message::Bundle {
-        leaves,
-        blobs: Vec::new(),
-    })?;
-
-    chan.send(&Message::Done {
-        head_b3_hex: head_hex,
-    })?;
-    Ok(())
+    send_objects(chan, &cas, &objects, false)?;
+    send_leaves_and_done(repo, chan, head, &leaves)
 }
 
 /// Collect every CAS object hash reachable from `tree_hash` — blob hashes
@@ -1509,36 +1655,25 @@ fn fetch_into_created_target(
     identity: &Identity,
     tofu: crate::known_peers::TofuPolicy,
 ) -> Result<FetchSummary, P2pError> {
-    let mut chan = Channel::connect_to_repo(
-        url.socket_addr(),
-        identity,
-        url.repo.as_deref().unwrap_or(""),
-    )?;
-    enforce_tofu(url, &chan.remote_static, tofu)?;
-    eprintln!("connected to {}", hex::encode(chan.remote_static));
+    let mut session = Session::connect(url, identity, tofu)?;
+    eprintln!("connected to {}", hex::encode(session.chan.remote_static));
 
     // Decide which timeline to fetch. If the URL pinned one, use it; else
-    // ask the server and pick the first.
+    // ask the server, taking `main` if it is there.
     let timeline = match url.timeline.clone() {
         Some(t) => t,
         None => {
-            chan.send(&Message::ListTimelines)?;
-            match chan.recv()? {
-                Message::Timelines { names } => names
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| P2pError::Protocol("server has no timelines".into()))?,
-                Message::Error { message } => return Err(P2pError::Protocol(message)),
-                other => {
-                    return Err(P2pError::Protocol(format!(
-                        "unexpected response to ListTimelines: {:?}",
-                        other
-                    )));
-                }
-            }
+            let names = session.timelines()?;
+            names
+                .iter()
+                .find(|n| *n == "main")
+                .or_else(|| names.first())
+                .cloned()
+                .ok_or_else(|| P2pError::Protocol("server has no timelines".into()))?
         }
     };
 
+    let mut chan = session.chan;
     chan.send(&Message::WantTimeline {
         timeline: timeline.clone(),
         have: Vec::new(),
@@ -1634,6 +1769,229 @@ fn fetch_into_created_target(
         blobs_imported,
         head_b3_hex,
     })
+}
+
+/// A client's connection to one repository on a peer or hub.
+///
+/// The host holds that repository for as long as this lives, so drop it before
+/// waiting on a person.
+pub struct Session {
+    chan: Channel,
+}
+
+/// A remote timeline whose seals are now all in the local repository.
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    /// Local index of the remote timeline's tip.
+    pub tip: u64,
+    /// The tip's hash as the remote knows it. The local seal's hash differs
+    /// when its parents sit at other indices here.
+    pub remote_tip: String,
+    pub seals_landed: usize,
+    pub seals_known: usize,
+    pub objects_received: usize,
+}
+
+/// A whole number of seals received from the remote, before any has landed.
+struct Received {
+    leaves: Vec<WireLeaf>,
+    objects: usize,
+    head_b3_hex: String,
+}
+
+impl Session {
+    pub fn connect(
+        url: &PeerUrl,
+        identity: &Identity,
+        tofu: crate::known_peers::TofuPolicy,
+    ) -> Result<Self, P2pError> {
+        let chan = Channel::connect_as(
+            url.socket_addr(),
+            identity,
+            url.repo.as_deref().unwrap_or(""),
+            url.owner.as_deref().unwrap_or(""),
+        )?;
+        enforce_tofu(url, &chan.remote_static, tofu)?;
+        Ok(Self { chan })
+    }
+
+    /// Whether the remote can list seals without sending their contents.
+    pub fn lists_seals(&self) -> bool {
+        self.chan
+            .remote_features
+            .iter()
+            .any(|f| f == crate::p2p_proto::FEATURE_LIST_SEALS)
+    }
+
+    /// Send a request. A host that refused this connection has already said
+    /// why and hung up, so when sending fails look for that explanation.
+    fn request(&mut self, msg: &Message) -> Result<(), P2pError> {
+        self.chan.send(msg).map_err(|e| match self.chan.recv() {
+            Ok(Message::Error { message }) => P2pError::Protocol(message),
+            _ => e,
+        })
+    }
+
+    /// The remote's timelines, without the `peers/` refs inbound pushes land
+    /// on: those are the host's bookkeeping, not timelines people work on.
+    pub fn timelines(&mut self) -> Result<Vec<String>, P2pError> {
+        self.request(&Message::ListTimelines)?;
+        match self.chan.recv()? {
+            Message::Timelines { mut names } => {
+                names.retain(|n| !n.starts_with("peers/"));
+                Ok(names)
+            }
+            Message::Error { message } => Err(P2pError::Protocol(message)),
+            other => Err(P2pError::Protocol(format!(
+                "unexpected response to ListTimelines: {:?}",
+                other
+            ))),
+        }
+    }
+
+    /// Read `Bundle`s up to `Done`, storing objects in `cas` as they come.
+    fn receive(&mut self, cas: &crate::cas::FileCas) -> Result<Received, P2pError> {
+        let mut asm = BlobAssembler::default();
+        let mut leaves = Vec::new();
+        let mut objects = 0;
+        loop {
+            match self.chan.recv()? {
+                Message::BlobChunk {
+                    hash_hex,
+                    total_len,
+                    offset,
+                    data,
+                } => {
+                    if let Some(wb) = asm.feed(&hash_hex, total_len, offset, &data)? {
+                        apply_blob(cas, &wb)?;
+                        objects += 1;
+                    }
+                }
+                Message::Bundle {
+                    leaves: batch,
+                    blobs,
+                } => {
+                    leaves.extend(batch);
+                    objects += blobs.len();
+                    for wb in blobs {
+                        apply_blob(cas, &wb)?;
+                    }
+                }
+                Message::Done { head_b3_hex } => {
+                    asm.finish()?;
+                    return Ok(Received {
+                        leaves,
+                        objects,
+                        head_b3_hex,
+                    });
+                }
+                Message::Error { message } => return Err(P2pError::Protocol(message)),
+                other => {
+                    return Err(P2pError::Protocol(format!(
+                        "unexpected message: {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Match the seals of remote `timeline` against the local ones. Returns
+    /// the remote's listing and a lander that knows which of them are here.
+    fn list_seals(
+        &mut self,
+        repo: &crate::repo::Repo,
+        cas: &crate::cas::FileCas,
+        timeline: &str,
+    ) -> Result<(Received, LeafLander), P2pError> {
+        self.request(&Message::ListSeals {
+            timeline: timeline.to_string(),
+        })?;
+        let listed = self.receive(cas)?;
+        let mut lander = LeafLander::default();
+        for wl in &listed.leaves {
+            lander.recognize(repo, wl)?;
+        }
+        Ok((listed, lander))
+    }
+
+    /// Local index of remote `timeline`'s tip, or `None` if that seal is not
+    /// here. Transfers no contents; needs [`lists_seals`](Self::lists_seals).
+    pub fn find_tip(
+        &mut self,
+        repo: &crate::repo::Repo,
+        timeline: &str,
+    ) -> Result<Option<u64>, P2pError> {
+        let cas = open_cas(repo)?;
+        let (listed, lander) = self.list_seals(repo, &cas, timeline)?;
+        Ok(lander.local_idx_for_wire_hash(&listed.head_b3_hex))
+    }
+
+    /// Bring every seal of remote `timeline` into `repo` and point the local
+    /// timeline `onto` at its tip. `onto` moves unconditionally, so pass a
+    /// scratch name unless it does not exist yet.
+    ///
+    /// Seals land only once all their contents have arrived, and against a
+    /// remote that can list seals only the missing ones are transferred.
+    pub fn fetch(
+        &mut self,
+        repo: &mut crate::repo::Repo,
+        timeline: &str,
+        onto: &str,
+    ) -> Result<Fetched, P2pError> {
+        let cas = open_cas(repo)?;
+        let (mut lander, have) = if self.lists_seals() {
+            let (listed, lander) = self.list_seals(repo, &cas, timeline)?;
+            let have = lander.frontier(&listed)?;
+            (lander, have)
+        } else {
+            (LeafLander::default(), Vec::new())
+        };
+        self.request(&Message::WantTimeline {
+            timeline: timeline.to_string(),
+            have,
+        })?;
+        let received = self.receive(&cas)?;
+
+        let roots = received
+            .leaves
+            .iter()
+            .map(|wl| crate::leaf::parse_leaf(&wl.canonical).map(|leaf| leaf.tree_root))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| P2pError::Protocol(format!("parse leaf: {}", e)))?;
+        verify_trees_present(&cas, &roots).map_err(|e| {
+            P2pError::Protocol(format!(
+                "the remote's seals reference files that never arrived ({e})"
+            ))
+        })?;
+        cas.flush().map_err(|e| P2pError::Io(e.to_string()))?;
+
+        for wl in &received.leaves {
+            lander.land(repo, onto, wl)?;
+        }
+        let tip = lander
+            .local_idx_for_wire_hash(&received.head_b3_hex)
+            .ok_or_else(|| {
+                P2pError::Protocol(format!(
+                    "server reported tip {} but that leaf never arrived — transfer truncated",
+                    received.head_b3_hex
+                ))
+            })?;
+        repo.set_timeline_head(onto, tip)
+            .map_err(|e| P2pError::Io(e.to_string()))?;
+        Ok(Fetched {
+            tip,
+            remote_tip: received.head_b3_hex,
+            seals_landed: lander.leaves_landed,
+            seals_known: lander.sender_to_local.len() - lander.leaves_landed,
+            objects_received: received.objects,
+        })
+    }
+}
+
+fn open_cas(repo: &crate::repo::Repo) -> Result<crate::cas::FileCas, P2pError> {
+    crate::cas::FileCas::new(repo.ivaldi_dir.join("objects"))
+        .map_err(|e| P2pError::Io(e.to_string()))
 }
 
 /// Apply the TOFU policy after a successful Noise handshake. On `Match`
@@ -1998,12 +2356,7 @@ pub fn push_to(
         .map_err(|e| P2pError::Io(e.to_string()))?
         .ok_or_else(|| P2pError::Protocol(format!("local timeline '{}' has no head", timeline)))?;
 
-    let mut chan = Channel::connect_to_repo(
-        url.socket_addr(),
-        identity,
-        url.repo.as_deref().unwrap_or(""),
-    )?;
-    enforce_tofu(url, &chan.remote_static, tofu)?;
+    let mut chan = Session::connect(url, identity, tofu)?.chan;
 
     chan.send(&Message::PushStart {
         timeline: timeline.to_string(),
@@ -2097,6 +2450,7 @@ pub fn push_to(
                     needed_leaves.insert(idx);
                 }
             }
+            Message::Error { message } => return Err(P2pError::Protocol(message)),
             other => {
                 return Err(P2pError::Protocol(format!(
                     "expected push inventory reply, got {other:?}"
@@ -2124,6 +2478,7 @@ pub fn push_to(
                     missing_objects.insert(hash);
                 }
             }
+            Message::Error { message } => return Err(P2pError::Protocol(message)),
             other => {
                 return Err(P2pError::Protocol(format!(
                     "expected push inventory reply, got {other:?}"
@@ -2156,6 +2511,44 @@ pub fn push_to(
             other
         ))),
     }
+}
+
+/// Tests in this module touch the global `IVALDI_KNOWN_PEERS` env var
+/// so the TOFU enforcer doesn't write to the developer's real
+/// `~/.ivaldi/known_peers`. Cargo runs tests in parallel by default,
+/// so guard the env mutation + the TOFU-enforcing call with a
+/// process-wide mutex.
+#[cfg(test)]
+fn tofu_guard() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run `f` with `IVALDI_KNOWN_PEERS` pointing at a fresh tempfile.
+/// `set_var` / `remove_var` are `unsafe` on edition 2024 because env
+/// is process-global; we serialize via `tofu_guard` so concurrent
+/// tests don't race, which is the documented soundness requirement.
+#[cfg(test)]
+pub(crate) fn with_isolated_known_peers<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = tofu_guard();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let prev = std::env::var_os("IVALDI_KNOWN_PEERS");
+    // SAFETY: serialized by `tofu_guard`; no other thread mutates
+    // this env var concurrently for the duration of `f`.
+    unsafe {
+        std::env::set_var("IVALDI_KNOWN_PEERS", tmp.path());
+    }
+    let result = f();
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var("IVALDI_KNOWN_PEERS", v),
+            None => std::env::remove_var("IVALDI_KNOWN_PEERS"),
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2204,42 +2597,6 @@ mod tests {
             })
             .count();
         assert!(node_count > n, "interior nodes missing from transfer set");
-    }
-
-    /// Tests in this module touch the global `IVALDI_KNOWN_PEERS` env var
-    /// so the TOFU enforcer doesn't write to the developer's real
-    /// `~/.ivaldi/known_peers`. Cargo runs tests in parallel by default,
-    /// so guard the env mutation + the TOFU-enforcing call with a
-    /// process-wide mutex.
-    fn tofu_guard() -> std::sync::MutexGuard<'static, ()> {
-        use std::sync::{Mutex, OnceLock};
-        static GATE: OnceLock<Mutex<()>> = OnceLock::new();
-        GATE.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Run `f` with `IVALDI_KNOWN_PEERS` pointing at a fresh tempfile.
-    /// `set_var` / `remove_var` are `unsafe` on edition 2024 because env
-    /// is process-global; we serialize via `tofu_guard` so concurrent
-    /// tests don't race, which is the documented soundness requirement.
-    fn with_isolated_known_peers<R>(f: impl FnOnce() -> R) -> R {
-        let _guard = tofu_guard();
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let prev = std::env::var_os("IVALDI_KNOWN_PEERS");
-        // SAFETY: serialized by `tofu_guard`; no other thread mutates
-        // this env var concurrently for the duration of `f`.
-        unsafe {
-            std::env::set_var("IVALDI_KNOWN_PEERS", tmp.path());
-        }
-        let result = f();
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("IVALDI_KNOWN_PEERS", v),
-                None => std::env::remove_var("IVALDI_KNOWN_PEERS"),
-            }
-        }
-        result
     }
 
     #[test]
@@ -2301,6 +2658,39 @@ mod tests {
             PeerUrl::detect("ivaldi://hub/atmo/main"),
             PeerUrl::parse("ivaldi://hub/atmo/main")
         );
+    }
+
+    #[test]
+    fn hub_addresses_name_an_owner_and_a_repo() {
+        let u = PeerUrl::parse("hub://hub.example.com/raven/atmo").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("hub.example.com", DEFAULT_PORT));
+        assert_eq!(u.owner.as_deref(), Some("raven"));
+        assert_eq!(u.repo.as_deref(), Some("atmo"));
+        assert_eq!(u.timeline, None);
+        assert_eq!(u.default_dir(), "atmo");
+
+        let u = PeerUrl::detect("hub://10.0.0.5:9500/raven/atmo/release/1.0").unwrap();
+        assert_eq!(u.port, 9500);
+        assert_eq!(u.timeline.as_deref(), Some("release/1.0"));
+
+        for url in [
+            "hub://hub.example.com/raven/atmo",
+            "hub://hub.example.com:9500/raven/atmo/feature/x",
+        ] {
+            assert_eq!(PeerUrl::parse(url).unwrap().to_url(), url);
+        }
+        for bad in [
+            "hub://",
+            "hub://host",
+            "hub://host/atmo",
+            "hub://host//atmo",
+            "hub:///raven/atmo",
+            "hub://host:port/raven/atmo",
+            "hub://host/raven/atmo/../main",
+            "hub://host/ra ven/atmo",
+        ] {
+            assert_eq!(PeerUrl::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -3561,11 +3951,15 @@ mod tests {
             noise,
             remote_static,
             remote_repo: String::new(),
+            remote_owner: String::new(),
+            remote_features: Vec::new(),
         };
         old_peer
             .send(&Message::Hello {
                 version: crate::p2p_proto::PROTOCOL_VERSION - 1,
                 repo: String::new(),
+                owner: String::new(),
+                features: Vec::new(),
             })
             .unwrap();
 

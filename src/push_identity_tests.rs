@@ -15,8 +15,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::git_remote::{
-    AdvertisedRef, FetchResult, GitObject, GitObjectKind, PushReport, import_fetch_result,
-    parse_report_status, plan_push, receive_pack_commands,
+    FetchResult, GitObject, GitObjectKind, PushReport, import_fetch_result, parse_discovery,
+    parse_report_status, prepare_push,
 };
 use crate::remote::HashMapping;
 use crate::repo::Repo;
@@ -148,27 +148,26 @@ fn fetch_all(work: &Path, branch: &str) -> FetchResult {
 /// Upload `branch` to the bare repository the way `ivaldi upload` does:
 /// advertisement → `plan_push` → pack → receive-pack → record the new tip.
 fn upload(repo: &Repo, branch: &str, bare: &Path) -> Result<PushReport, String> {
-    let advertised: Vec<AdvertisedRef> =
-        git(bare, &["for-each-ref", "--format=%(objectname) %(refname)"])
-            .lines()
-            .filter_map(|l| l.split_once(' '))
-            .map(|(id, name)| AdvertisedRef {
-                id: id.to_string(),
-                name: name.to_string(),
-            })
-            .collect();
+    let advertisement = Command::new("git")
+        .args(["receive-pack", "--stateless-rpc", "--advertise-refs"])
+        .arg(bare)
+        .output()
+        .unwrap();
+    assert!(advertisement.status.success());
+    let advertised = parse_discovery(&advertisement.stdout).unwrap();
     let head_idx = repo.get_timeline_head(branch).unwrap().unwrap();
     let mapping = HashMapping::new(&repo.ivaldi_dir);
-    let plan = plan_push(repo, branch, head_idx, &advertised, &mapping, false, false)
-        .map_err(|e| e.to_string())?;
-    if plan.updates.is_empty() {
-        return Err("nothing to push".into());
-    }
-
-    let mut objects: Vec<&crate::git_export::GitObject> = plan.objects.values().collect();
-    objects.sort_by_key(|o| o.sha1);
-    let mut body = receive_pack_commands(&plan.updates);
-    body.extend(crate::git_pack_writer::write_pack(&objects).unwrap());
+    let plan = prepare_push(
+        repo,
+        branch,
+        head_idx,
+        &advertised.refs,
+        &mapping,
+        true,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    let body = plan.body;
 
     let mut child = Command::new("git")
         .args(["receive-pack", "--stateless-rpc"])
@@ -189,12 +188,7 @@ fn upload(repo: &Repo, branch: &str, bare: &Path) -> Result<PushReport, String> 
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let new_tip = plan
-        .updates
-        .iter()
-        .find(|(name, _, _)| *name == format!("refs/heads/{branch}"))
-        .map(|(_, _, new)| new.clone())
-        .unwrap();
+    let new_tip = plan.branch_tip.unwrap();
     crate::git_remote::record_pushed_tip(repo, head_idx, &new_tip);
     Ok(report)
 }
@@ -374,7 +368,7 @@ fn upload_reuses_imported_shas_when_remote_main_moved_on() {
     // Uploading again is a no-op, not a second copy.
     assert_eq!(
         upload(&repo, "feature", &bare).unwrap_err(),
-        "nothing to push"
+        "nothing to push: the remote already has this timeline and its tags"
     );
     assert_eq!(ahead_of_main(&bare).len(), 2);
 }
@@ -515,4 +509,110 @@ fn format_4_upload_to_an_empty_portal_keeps_imported_dotfiles() {
         );
     }
     assert!(!files.contains(".ivaldiignore"), "{files}");
+}
+
+#[test]
+fn sha256_wire_round_trip_and_incremental_push() {
+    if !have_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let bare = tmp.path().join("remote.git");
+    let local = tmp.path().join("local");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    git(
+        &work,
+        &["init", "-q", "--object-format=sha256", "-b", "main"],
+    );
+    write(&work, "src/example", "one\n");
+    commit_all(&work, "first");
+    write(&work, "README", "read me\n");
+    let tip = commit_all(&work, "second");
+    git(&work, &["tag", "-a", "v1", "-m", "first release"]);
+    let tag = git(&work, &["rev-parse", "v1"]);
+    let advertisement = Command::new("git")
+        .args(["upload-pack", "--stateless-rpc", "--advertise-refs"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(advertisement.status.success());
+    let discovery = parse_discovery(&advertisement.stdout).unwrap();
+    let (_, head_id) = crate::git_remote::select_branch_from_discovery(&discovery, None).unwrap();
+    assert_eq!(head_id, tip);
+    let mut wants = vec![head_id.clone()];
+    wants.extend(crate::git_remote::tag_wants(&discovery.refs, &head_id));
+    let request = crate::git_remote::upload_pack_request(&wants, 0, &Default::default());
+    let mut child = Command::new("git")
+        .args(["upload-pack", "--stateless-rpc"])
+        .arg(&work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&request).unwrap();
+    let response = child.wait_with_output().unwrap();
+    assert!(response.status.success());
+    let received = crate::git_unpack::receive_pack(
+        response.stdout.as_slice(),
+        tmp.path(),
+        indicatif::ProgressBar::hidden(),
+        head_id.len() == 64,
+    )
+    .unwrap();
+    crate::forge::forge(&local).unwrap();
+    let mut repo = Repo::open(&local).unwrap();
+    import_fetch_result(
+        &mut repo,
+        &FetchResult {
+            branch: "main".into(),
+            head_sha: tip.clone(),
+            refs: discovery.refs,
+            objects: received.objects,
+            pack: Some(received.pack.into()),
+            shallow: received.shallow,
+        },
+    )
+    .unwrap();
+    let head = repo.get_timeline_head("main").unwrap().unwrap();
+    assert_eq!(
+        repo.get_leaf(head).unwrap().unwrap().meta.get("git.sha256"),
+        Some(&tip)
+    );
+    git(
+        tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha256",
+            "-b",
+            "main",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["config", "receive.fsckObjects", "true"]);
+    upload(&repo, "main", &bare).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "main"]), tip);
+    assert_eq!(git(&bare, &["rev-parse", "v1"]), tag);
+    seal_change(&mut repo, "src/example", b"two\n", "third");
+    upload(&repo, "main", &bare).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "main^"]), tip);
+    assert_eq!(git(&bare, &["show", "main:src/example"]), "two");
+    git(&bare, &["fsck", "--strict"]);
+    let other = tmp.path().join("other.git");
+    git(
+        tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "--object-format=sha1",
+            other.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        upload(&repo, "main", &other)
+            .unwrap_err()
+            .contains("different object format")
+    );
 }

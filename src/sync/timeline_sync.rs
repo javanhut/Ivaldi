@@ -256,6 +256,57 @@ pub fn sync_timeline(
     }
     let remote_tip_sha = remote_commits[0].sha.clone();
 
+    integrate(
+        repo,
+        Incoming {
+            timeline,
+            remote: &format!("{owner}/{repo_name}"),
+            remote_tip: &remote_tip_sha,
+            common_ancestor: common_ancestor_idx,
+            remote_seals: new_remote_count,
+            local_seals: new_local_count as usize,
+        },
+        |repo, onto| {
+            import_commit_history_into(client, repo, owner, repo_name, onto, remote_commits)?;
+            Ok(())
+        },
+        consent,
+        force,
+        collisions,
+    )
+}
+
+/// Remote seals about to be integrated into a local timeline.
+pub(super) struct Incoming<'a> {
+    pub timeline: &'a str,
+    /// The remote as shown to the user, e.g. `owner/repo`.
+    pub remote: &'a str,
+    /// The remote's own id for its tip: a Git commit id, or [`native_tip`].
+    pub remote_tip: &'a str,
+    pub common_ancestor: Option<u64>,
+    pub remote_seals: usize,
+    pub local_seals: usize,
+}
+
+/// Marks a tip id as an Ivaldi hash, which must never be recorded as a Git id.
+const NATIVE_TIP: &str = "b3:";
+
+pub(super) fn native_tip(hash_hex: &str) -> String {
+    format!("{NATIVE_TIP}{hash_hex}")
+}
+
+/// Fast-forward or fuse `incoming` into the checked-out timeline, asking
+/// first. `import` points the timeline it is given at the remote tip.
+pub(super) fn integrate(
+    repo: &mut Repo,
+    incoming: Incoming<'_>,
+    import: impl FnOnce(&mut Repo, &str) -> Result<(), SyncError>,
+    consent: &mut dyn FnMut(usize, usize) -> bool,
+    force: bool,
+    collisions: Collisions<'_>,
+) -> Result<SyncResult, SyncError> {
+    let local_head_idx = repo.get_timeline_head(incoming.timeline)?;
+
     // Sync rewrites the workspace to match the incoming tree (overwriting and
     // deleting files), so any uncommitted change would be silently lost.
     // Refuse before touching anything if the working tree is dirty — unless
@@ -268,7 +319,7 @@ pub fn sync_timeline(
     // Consent gate: everything above only fetched and compared; everything
     // below mutates the user's timeline. Ivaldi never integrates remote
     // changes without permission.
-    if !consent(new_remote_count, new_local_count as usize) {
+    if !consent(incoming.remote_seals, incoming.local_seals) {
         return Err(SyncError::Declined);
     }
 
@@ -278,33 +329,23 @@ pub fn sync_timeline(
     let snapshot = crate::snapshot::take(repo, &repo.cas, "sync")
         .map_err(|e| SyncError::Other(e.to_string()))?;
 
-    if new_local_count == 0 {
+    if incoming.local_seals == 0 {
         let journal = CheckoutJournal {
-            timeline: timeline.to_string(),
+            timeline: incoming.timeline.to_string(),
             snapshot_id: snapshot,
             previous_head: local_head_idx,
-            remote_tip: remote_tip_sha,
+            remote_tip: incoming.remote_tip.to_string(),
             force,
             undo: None,
         };
-        return sync_fast_forward(client, repo, owner, repo_name, journal, remote_commits);
+        return fast_forward(repo, journal, import);
     }
 
     if force {
         discard_staged_changes(repo)?;
     }
 
-    let result = sync_diverged(
-        client,
-        repo,
-        owner,
-        repo_name,
-        timeline,
-        common_ancestor_idx,
-        &remote_tip_sha,
-        remote_commits,
-        collisions,
-    );
+    let result = sync_diverged(repo, incoming, import, collisions);
     // A sync that backed out integrated nothing, so there is nothing for
     // `oops` to undo — and a snapshot of it would sit in front of the one the
     // user actually wants.
@@ -351,8 +392,8 @@ fn ensure_workspace_clean(repo: &Repo, local_head_idx: Option<u64>) -> Result<()
         String::new()
     };
     Err(SyncError::Other(format!(
-        "you have uncommitted changes that sync would overwrite:\n  {}{}\n\n\
-         Seal them ('ivaldi seal') or throw them away ('ivaldi reverse --all') before syncing.",
+        "you have uncommitted changes that bringing in the remote seals would overwrite:\n  {}{}\n\n\
+         Seal them ('ivaldi seal') or throw them away ('ivaldi reverse --all'), then try again.",
         shown.join("\n  "),
         suffix
     )))
@@ -374,7 +415,7 @@ fn discard_staged_changes(repo: &Repo) -> Result<(), SyncError> {
 }
 
 /// A `SyncResult` for the nothing-to-do case.
-fn up_to_date_result() -> SyncResult {
+pub(super) fn up_to_date_result() -> SyncResult {
     SyncResult {
         added: vec![],
         modified: vec![],
@@ -470,7 +511,7 @@ fn remote_tip_mapping_is_stale(
     let authenticated = leaf
         .meta
         .get("sync.remote_tip")
-        .or_else(|| leaf.meta.get("git.sha1"));
+        .or_else(|| crate::remote::imported_id(&leaf));
     if authenticated.map(String::as_str) == Some(remote_tip.sha.as_str())
         || hash_mapping.is_verified(&remote_tip.sha)
     {
@@ -561,26 +602,17 @@ fn count_new_local_commits(
     }
 }
 
-/// Journal the original head and checkout policy before import can advance
-/// the timeline or a forced sync clears staging.
-fn sync_fast_forward(
-    client: &GitHubClient,
+/// Journal the original head and checkout policy before `advance` can move
+/// the timeline or a forced sync clears staging, then bring the working
+/// directory up to the new head.
+fn fast_forward(
     repo: &mut Repo,
-    owner: &str,
-    repo_name: &str,
     journal: CheckoutJournal,
-    remote_commits: Vec<CommitInfo>,
+    advance: impl FnOnce(&mut Repo, &str) -> Result<(), SyncError>,
 ) -> Result<SyncResult, SyncError> {
     journal.save(repo)?;
     let update = (|| {
-        import_commit_history_into(
-            client,
-            repo,
-            owner,
-            repo_name,
-            &journal.timeline,
-            remote_commits,
-        )?;
+        advance(repo, &journal.timeline)?;
         crate::failpoint::fail_point("sync.ff_after_import");
         apply_sync_checkout(repo, &journal)
     })();
@@ -596,6 +628,64 @@ fn sync_fast_forward(
         was_fused: false,
         conflicts: vec![],
     })
+}
+
+/// Land harvested seals, already imported on `scratch`, on the existing local
+/// `timeline` without ever dropping a local seal from it.
+///
+/// Returns the timeline the remote seals stay parked on when the two sides
+/// have diverged; `None` when `timeline` now contains everything.
+pub(super) fn land_harvest(
+    repo: &mut Repo,
+    timeline: &str,
+    scratch: &str,
+    remote_tip: &str,
+) -> Result<Option<String>, SyncError> {
+    let missing = |name: &str| SyncError::Other(format!("timeline '{name}' has no head"));
+    let local = repo
+        .get_timeline_head(timeline)?
+        .ok_or_else(|| missing(timeline))?;
+    let remote = repo
+        .get_timeline_head(scratch)?
+        .ok_or_else(|| missing(scratch))?;
+
+    if repo.is_ancestor(remote, local)? {
+        return Ok(None);
+    }
+    if !repo.is_ancestor(local, remote)? {
+        // Harvesting the same diverged tip again must not pile up timelines.
+        let prefix = scratch_name(timeline);
+        let earlier = repo
+            .list_timelines()?
+            .into_iter()
+            .find(|(name, head)| *head == remote && name != scratch && name.starts_with(&prefix));
+        return Ok(Some(
+            earlier.map_or_else(|| scratch.to_string(), |(name, _)| name),
+        ));
+    }
+    if repo.current_timeline()? != timeline {
+        repo.set_timeline_head(timeline, remote)?;
+        return Ok(None);
+    }
+
+    // The checked-out timeline moves together with its files. Moving the head
+    // alone would show the harvested changes reversed, and the next seal
+    // would undo them.
+    ensure_workspace_clean(repo, Some(local))?;
+    let snapshot_id = crate::snapshot::take(repo, &repo.cas, "harvest")
+        .map_err(|e| SyncError::Other(e.to_string()))?;
+    let journal = CheckoutJournal {
+        timeline: timeline.to_string(),
+        snapshot_id,
+        previous_head: Some(local),
+        remote_tip: remote_tip.to_string(),
+        force: false,
+        undo: None,
+    };
+    fast_forward(repo, journal, |repo, timeline| {
+        Ok(repo.set_timeline_head(timeline, remote)?)
+    })?;
+    Ok(None)
 }
 
 fn apply_sync_checkout(
@@ -624,18 +714,19 @@ fn checkout_retry_error(error: SyncError) -> SyncError {
 
 /// Sync diverged path: import remote commits into a temp timeline, three-way
 /// fuse against the common ancestor, then clean up the temp timeline.
-#[allow(clippy::too_many_arguments)]
 fn sync_diverged(
-    client: &GitHubClient,
     repo: &mut Repo,
-    owner: &str,
-    repo_name: &str,
-    timeline: &str,
-    common_ancestor_idx: Option<u64>,
-    remote_tip_sha: &str,
-    remote_commits: Vec<CommitInfo>,
+    incoming: Incoming<'_>,
+    import: impl FnOnce(&mut Repo, &str) -> Result<(), SyncError>,
     collisions: Collisions<'_>,
 ) -> Result<SyncResult, SyncError> {
+    let Incoming {
+        timeline,
+        remote,
+        remote_tip: remote_tip_sha,
+        common_ancestor: common_ancestor_idx,
+        ..
+    } = incoming;
     // Same value as captured before the ancestor search: nothing between
     // there and here mutates this timeline's head.
     let local_head_idx = repo.get_timeline_head(timeline)?;
@@ -663,14 +754,7 @@ fn sync_diverged(
     crate::failpoint::fail_point("sync.after_temp_timeline");
 
     // Import remote history into temp timeline (fetch from real remote branch)
-    let _import = import_commit_history_into(
-        client,
-        repo,
-        owner,
-        repo_name,
-        &temp_timeline,
-        remote_commits,
-    )?;
+    import(repo, &temp_timeline)?;
 
     // Get file sets for three-way merge
     let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
@@ -716,10 +800,9 @@ fn sync_diverged(
         };
         match collisions {
             Collisions::Ask(resolver) => {
-                let remote = format!("{owner}/{repo_name}");
                 let labels = crate::resolve::Labels {
                     mine: timeline,
-                    theirs: &remote,
+                    theirs: remote,
                     on_quit: "cancels the sync; nothing has been integrated",
                 };
                 for conflict in &fuse_result.conflicts {
@@ -805,10 +888,7 @@ fn sync_diverged(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
-        format!(
-            "Fused sync from {}/{} (branch: {})",
-            owner, repo_name, timeline
-        ),
+        format!("Fused sync from {remote} (branch: {timeline})"),
     );
     fuse_leaf.prev_idx = our_head;
     if their_head != crate::leaf::NO_PARENT {
@@ -863,7 +943,7 @@ fn sync_diverged(
 /// The append-only fuse transaction is authoritative only when its parents
 /// exactly match the journal; otherwise no fuse landed and the temp state is
 /// discarded. Repeating this recovery is harmless.
-fn recover_interrupted_sync(repo: &mut Repo) -> Result<(), SyncError> {
+pub(super) fn recover_interrupted_sync(repo: &mut Repo) -> Result<(), SyncError> {
     let path = repo.ivaldi_dir.join(SYNC_JOURNAL);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -917,7 +997,7 @@ pub(crate) fn finish_interrupted_checkout(repo: &Repo) -> Result<bool, SyncError
     let leaf = repo
         .get_leaf(head)?
         .ok_or_else(|| SyncError::Other(format!("leaf {head} not found")))?;
-    let reached_tip = leaf.meta.get("git.sha1") == Some(&journal.remote_tip)
+    let reached_tip = crate::remote::imported_id(&leaf) == Some(&journal.remote_tip)
         || HashMapping::new(&repo.ivaldi_dir).get_blake3(&journal.remote_tip) == Some(leaf.hash());
     if Some(head) != journal.previous_head || reached_tip {
         apply_sync_checkout(repo, &journal).map_err(checkout_retry_error)?;
@@ -933,12 +1013,18 @@ fn write_sync_journal(repo: &Repo, journal: &SyncJournal) -> Result<(), SyncErro
     Ok(())
 }
 
+/// Scratch timeline for remote seals; `fuse` drops timelines named like this
+/// once a merge references them.
+fn scratch_name(timeline: &str) -> String {
+    format!("__sync_{timeline}")
+}
+
 /// Choose a scratch timeline without claiming any pre-existing user name.
 /// The repository process lock serializes CLI callers between this check and
 /// journal publication; direct library callers must provide the same writer
 /// isolation required by every other mutating repository operation.
-fn allocate_temp_timeline(repo: &Repo, timeline: &str) -> Result<String, SyncError> {
-    let base = format!("__sync_{timeline}");
+pub(super) fn allocate_temp_timeline(repo: &Repo, timeline: &str) -> Result<String, SyncError> {
+    let base = scratch_name(timeline);
     for suffix in 0..=10_000u32 {
         let candidate = if suffix == 0 {
             base.clone()
@@ -973,7 +1059,7 @@ fn create_temp_timeline(
 }
 
 /// Best-effort removal of the temp sync timeline (head entry + ref file).
-fn cleanup_temp_timeline(repo: &Repo, temp_timeline: &str) {
+pub(super) fn cleanup_temp_timeline(repo: &Repo, temp_timeline: &str) {
     let _ = repo.store.remove_timeline_head(temp_timeline);
     if let Ok(path) = timeline_ref_path(&repo.ivaldi_dir, temp_timeline) {
         let _ = fs::remove_file(path);
@@ -994,7 +1080,7 @@ fn map_remote_tip_to_imported_leaf(
     remote_tip_sha: &str,
     imported_tip_idx: u64,
 ) -> Result<(), SyncError> {
-    if imported_tip_idx == crate::leaf::NO_PARENT {
+    if imported_tip_idx == crate::leaf::NO_PARENT || remote_tip_sha.starts_with(NATIVE_TIP) {
         return Ok(());
     }
     let Some(imported_tip) = repo.get_leaf(imported_tip_idx)? else {
@@ -1383,7 +1469,6 @@ mod tests {
     }
 
     /// [`diverged_repo`] without the local seal: the remote is simply ahead.
-    #[cfg(unix)]
     fn fast_forward_repo() -> (tempfile::TempDir, Repo) {
         use crate::fsmerkle::{Entry, MODE_FILE, NodeKind};
         let dir = tempfile::tempdir().unwrap();
@@ -1495,6 +1580,23 @@ mod tests {
     }
 
     fn sync_against_mock(repo: &mut Repo) -> Result<SyncResult, SyncError> {
+        with_mock_github(|client| {
+            sync_timeline(
+                client,
+                repo,
+                "o",
+                "r",
+                "main",
+                &mut |_, _| true,
+                false,
+                Collisions::Refuse,
+            )
+        })
+    }
+
+    /// Run `f` with a client for a mock GitHub serving
+    /// [`diverged_mock_response`].
+    fn with_mock_github<T>(f: impl FnOnce(&GitHubClient) -> T) -> T {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1537,16 +1639,7 @@ mod tests {
         });
         let base = format!("http://{address}");
         let client = GitHubClient::with_base_urls(&base, &base);
-        let result = sync_timeline(
-            &client,
-            repo,
-            "o",
-            "r",
-            "main",
-            &mut |_, _| true,
-            false,
-            Collisions::Refuse,
-        );
+        let result = f(&client);
         done.store(true, Ordering::Release);
         server.join().unwrap();
         result
@@ -1666,5 +1759,185 @@ mod tests {
             1,
             "only the fuse seal is local work on top of the imported remote tip"
         );
+    }
+
+    /// Upload `main` to a remote sitting at [`DIVERGED_REMOTE_TIP`], through
+    /// the real fast-forward check. Returns the outcome and the head each
+    /// accepted push would have sent.
+    fn upload_against_mock(
+        repo: &mut Repo,
+        timeline: &str,
+    ) -> (Result<super::super::UploadOutcome, SyncError>, Vec<u64>) {
+        let mut pushed = Vec::new();
+        let outcome = with_mock_github(|client| {
+            super::super::upload::upload_with(
+                client,
+                repo,
+                "o",
+                "r",
+                timeline,
+                false,
+                Collisions::Refuse,
+                |repo| {
+                    let head = repo.get_timeline_head(timeline).unwrap().unwrap();
+                    let mapping = HashMapping::new(&repo.ivaldi_dir);
+                    crate::git_remote::check_push_fast_forward(
+                        repo,
+                        &mapping,
+                        timeline,
+                        DIVERGED_REMOTE_TIP,
+                        head,
+                        false,
+                    )?;
+                    pushed.push(head);
+                    Ok(crate::git_remote::PushReport {
+                        unpack_ok: true,
+                        unpack_error: None,
+                        refs: vec![],
+                        skipped_tags: vec![],
+                    })
+                },
+            )
+        });
+        (outcome, pushed)
+    }
+
+    /// Harvest `main` from the mock onto the existing local timeline.
+    fn harvest_against_mock(repo: &mut Repo) -> Result<Option<String>, SyncError> {
+        let branch = crate::remote::RemoteBranch {
+            name: "main".into(),
+            sha1: DIVERGED_REMOTE_TIP.into(),
+        };
+        with_mock_github(|client| {
+            super::super::land_branch(repo, &branch.name, |repo, onto| {
+                let commits = client.list_commits("o", "r", "main", 0)?;
+                let import = import_commit_history_into(client, repo, "o", "r", onto, commits)?;
+                Ok((import, branch.sha1.clone()))
+            })
+        })
+        .map(|(_, parked)| parked)
+    }
+
+    /// A CI commit lands on the remote after every push; the next upload must
+    /// fuse it in and go through on the first attempt.
+    #[test]
+    fn upload_fuses_incoming_seals_and_pushes_in_one_go() {
+        let (dir, mut repo) = diverged_repo();
+        let sealed = repo.get_timeline_head("main").unwrap().unwrap();
+
+        let (outcome, pushed) = upload_against_mock(&mut repo, "main");
+        let outcome = outcome.unwrap();
+
+        assert!(outcome.integrated.unwrap().was_fused);
+        assert!(outcome.report.is_some());
+        let head = repo.get_timeline_head("main").unwrap().unwrap();
+        assert_eq!(pushed, vec![head]);
+        assert!(repo.is_ancestor(sealed, head).unwrap());
+        assert_push_carries_the_local_side(&plan_push_over_remote_tip(&repo));
+        for file in ["base.txt", "local.txt", "remote.txt"] {
+            assert!(dir.path().join(file).exists(), "{file} is missing");
+        }
+        assert!(ensure_workspace_clean(&repo, Some(head)).is_ok());
+    }
+
+    #[test]
+    fn upload_with_nothing_local_only_fast_forwards() {
+        let (dir, mut repo) = fast_forward_repo();
+        let (outcome, pushed) = upload_against_mock(&mut repo, "main");
+        let outcome = outcome.unwrap();
+        assert!(outcome.integrated.unwrap().was_fast_forward);
+        assert!(outcome.report.is_none());
+        assert!(pushed.is_empty());
+        assert!(dir.path().join("remote.txt").exists());
+    }
+
+    #[test]
+    fn upload_never_integrates_over_unsealed_work_or_another_timeline() {
+        let (dir, mut repo) = diverged_repo();
+        let head = repo.get_timeline_head("main").unwrap();
+        fs::write(dir.path().join("local.txt"), b"unsealed\n").unwrap();
+
+        let (outcome, pushed) = upload_against_mock(&mut repo, "main");
+        assert!(outcome.unwrap_err().to_string().contains("local.txt"));
+        assert!(pushed.is_empty());
+
+        repo.create_timeline("other", None).unwrap();
+        repo.switch_timeline("other").unwrap();
+        let (outcome, pushed) = upload_against_mock(&mut repo, "main");
+        assert!(matches!(
+            outcome,
+            Err(SyncError::GitRemote(
+                crate::git_remote::GitRemoteError::NonFastForward { .. }
+            ))
+        ));
+        assert!(pushed.is_empty());
+
+        assert_eq!(repo.get_timeline_head("main").unwrap(), head);
+        assert_eq!(
+            fs::read(dir.path().join("local.txt")).unwrap(),
+            b"unsealed\n"
+        );
+    }
+
+    /// Harvest used to point the timeline at the remote tip whatever it held,
+    /// leaving local seals on a leaf no timeline reached.
+    #[test]
+    fn harvest_keeps_local_seals_when_the_remote_diverged() {
+        let (dir, mut repo) = diverged_repo();
+        let sealed = repo.get_timeline_head("main").unwrap();
+
+        let parked = harvest_against_mock(&mut repo).unwrap().unwrap();
+        assert_eq!(repo.get_timeline_head("main").unwrap(), sealed);
+        assert!(dir.path().join("local.txt").exists());
+
+        // Again: same answer, no second scratch timeline.
+        assert_eq!(
+            harvest_against_mock(&mut repo).unwrap(),
+            Some(parked.clone())
+        );
+        assert_eq!(repo.list_timelines().unwrap().len(), 2);
+
+        // The advice harvest gives leads to an accepted upload.
+        let crate::fuse_op::Planned::Plan(plan) =
+            crate::fuse_op::plan(&repo, &parked, crate::fuse::Strategy::Auto).unwrap()
+        else {
+            panic!("the parked seals are not in main yet");
+        };
+        assert!(plan.conflicts.is_empty());
+        crate::fuse_op::seal(&mut repo, &plan).unwrap();
+        assert_eq!(repo.list_timelines().unwrap().len(), 1);
+        let (outcome, pushed) = upload_against_mock(&mut repo, "main");
+        assert!(outcome.unwrap().integrated.is_none());
+        assert_eq!(pushed.len(), 1);
+
+        // And with everything already in, harvest leaves the head alone.
+        assert_eq!(harvest_against_mock(&mut repo).unwrap(), None);
+        assert_eq!(repo.get_timeline_head("main").unwrap(), Some(pushed[0]));
+        drop(repo);
+        assert!(crate::verify::verify(dir.path(), true).ok);
+    }
+
+    /// Moving the checked-out head without its files showed the harvested
+    /// changes reversed, so the next seal undid them.
+    #[test]
+    fn harvest_fast_forward_moves_the_files_with_the_head() {
+        let (dir, mut repo) = fast_forward_repo();
+        let before = repo.get_timeline_head("main").unwrap();
+
+        fs::write(dir.path().join("base.txt"), b"unsealed\n").unwrap();
+        assert!(harvest_against_mock(&mut repo).is_err());
+        assert_eq!(repo.get_timeline_head("main").unwrap(), before);
+        assert_eq!(repo.list_timelines().unwrap().len(), 1);
+
+        fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+        assert_eq!(harvest_against_mock(&mut repo).unwrap(), None);
+        let head = repo.get_timeline_head("main").unwrap();
+        assert_ne!(head, before);
+        assert_eq!(
+            fs::read(dir.path().join("remote.txt")).unwrap(),
+            b"remote\n"
+        );
+        assert!(ensure_workspace_clean(&repo, head).is_ok());
+        assert!(!repo.ivaldi_dir.join(SYNC_CHECKOUT).exists());
     }
 }

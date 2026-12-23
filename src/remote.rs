@@ -1,11 +1,11 @@
-//! Remote API types and SHA1↔BLAKE3 hash mapping for Ivaldi VCS.
+//! Remote API types and Git ID ↔ BLAKE3 hash mapping for Ivaldi VCS.
 //!
 //! This module provides:
 //! - Data types for GitHub/GitLab API interactions
-//! - SHA1 ↔ BLAKE3 bidirectional hash mapping (for remote sync only)
+//! - Git ID ↔ BLAKE3 bidirectional hash mapping (for remote sync only)
 //! - Seal ↔ commit conversion metadata
 //!
-//! IMPORTANT: SHA1 is used ONLY for remote sync mapping.
+//! IMPORTANT: Git object hashing is used ONLY for remote sync mapping.
 //! All internal operations use BLAKE3 exclusively.
 
 use std::collections::BTreeMap;
@@ -13,6 +13,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::hash::B3Hash;
+
+/// Source identity authenticated by the imported seal, independent of the
+/// rebuildable hash-map cache.
+pub(crate) fn imported_id(leaf: &crate::leaf::Leaf) -> Option<&String> {
+    leaf.meta
+        .get("git.sha256")
+        .or_else(|| leaf.meta.get("git.sha1"))
+}
+
+pub(crate) fn record_imported_id(leaf: &mut crate::leaf::Leaf, id: &str) {
+    let key = if id.len() == 64 {
+        "git.sha256"
+    } else {
+        "git.sha1"
+    };
+    leaf.meta.insert(key.into(), id.to_owned());
+}
 
 /// A remote repository's metadata.
 #[derive(Debug, Clone)]
@@ -53,15 +70,16 @@ pub struct RemoteTreeEntry {
     pub size: Option<u64>,
 }
 
-/// Bidirectional SHA1 ↔ BLAKE3 hash mapping.
+/// Bidirectional Git object ID ↔ BLAKE3 mapping. Legacy sha1 names also
+/// cover SHA-256. The reverse index keeps one identity per format.
 ///
 /// Used ONLY during remote sync operations. Never used in internal pipeline.
 #[derive(Clone)]
 pub struct HashMapping {
-    /// SHA1 → BLAKE3
+    /// Git object ID → BLAKE3
     sha1_to_blake3: BTreeMap<String, B3Hash>,
-    /// BLAKE3 → SHA1
-    blake3_to_sha1: BTreeMap<B3Hash, String>,
+    /// BLAKE3 and hex width → Git object ID
+    blake3_to_sha1: BTreeMap<(B3Hash, usize), String>,
     /// Commit mappings whose local tree has been checked against the remote.
     ///
     /// Imported leaves carry authenticated `git.sha1` metadata and do not
@@ -93,23 +111,22 @@ impl HashMapping {
         mapping
     }
 
-    /// Map a SHA1 hash to a BLAKE3 hash.
+    /// Map a Git object ID to a BLAKE3 hash.
     pub fn insert(&mut self, sha1: &str, blake3: B3Hash) {
         if self.sha1_to_blake3.get(sha1).copied() != Some(blake3) {
             self.verified_sha1.remove(sha1);
         }
         self.sha1_to_blake3.insert(sha1.to_string(), blake3);
-        self.blake3_to_sha1.insert(blake3, sha1.to_string());
+        self.blake3_to_sha1
+            .insert((blake3, sha1.len()), sha1.to_string());
     }
 
-    /// Record `sha1` as the Git identity of `blake3` unless `blake3` already
-    /// has a different one. Export uses this: a seal (or tree, or blob) is one
-    /// Git object, and giving it a second SHA1 makes the reverse lookup pick
-    /// between them arbitrarily. Returns whether the entry was recorded.
+    /// Keep one identity per object format. Repeated exports of a seal,
+    /// tree or blob in the same format must agree on its Git ID.
     pub fn insert_identity(&mut self, sha1: &str, blake3: B3Hash) -> bool {
         if self
             .blake3_to_sha1
-            .get(&blake3)
+            .get(&(blake3, sha1.len()))
             .is_some_and(|existing| existing != sha1)
         {
             return false;
@@ -118,14 +135,21 @@ impl HashMapping {
         true
     }
 
-    /// Look up BLAKE3 hash by SHA1.
+    /// Look up a BLAKE3 hash by Git object ID.
     pub fn get_blake3(&self, sha1: &str) -> Option<B3Hash> {
         self.sha1_to_blake3.get(sha1).copied()
     }
 
-    /// Look up SHA1 by BLAKE3 hash.
+    /// Look up a Git ID, preferring SHA-1 for legacy callers.
     pub fn get_sha1(&self, blake3: B3Hash) -> Option<&str> {
-        self.blake3_to_sha1.get(&blake3).map(|s| s.as_str())
+        self.get_git_id(blake3, 40)
+            .or_else(|| self.get_git_id(blake3, 64))
+    }
+
+    pub(crate) fn get_git_id(&self, blake3: B3Hash, hex_len: usize) -> Option<&str> {
+        self.blake3_to_sha1
+            .get(&(blake3, hex_len))
+            .map(String::as_str)
     }
 
     /// Remove a mapping by SHA1 key. The reverse entry goes only if it named
@@ -133,9 +157,13 @@ impl HashMapping {
     /// must not leave the hash with no identity at all.
     pub fn remove_sha1(&mut self, sha1: &str) {
         if let Some(blake3) = self.sha1_to_blake3.remove(sha1)
-            && self.blake3_to_sha1.get(&blake3).map(String::as_str) == Some(sha1)
+            && self
+                .blake3_to_sha1
+                .get(&(blake3, sha1.len()))
+                .map(String::as_str)
+                == Some(sha1)
         {
-            self.blake3_to_sha1.remove(&blake3);
+            self.blake3_to_sha1.remove(&(blake3, sha1.len()));
         }
         self.verified_sha1.remove(sha1);
     }
@@ -143,10 +171,15 @@ impl HashMapping {
     /// Drop the BLAKE3 → SHA1 direction for `blake3`, but only while it still
     /// names `sha1`. The SHA1 → BLAKE3 direction is left alone.
     pub fn forget_sha1_of(&mut self, blake3: B3Hash, sha1: &str) -> bool {
-        if self.blake3_to_sha1.get(&blake3).map(String::as_str) != Some(sha1) {
+        if self
+            .blake3_to_sha1
+            .get(&(blake3, sha1.len()))
+            .map(String::as_str)
+            != Some(sha1)
+        {
             return false;
         }
-        self.blake3_to_sha1.remove(&blake3);
+        self.blake3_to_sha1.remove(&(blake3, sha1.len()));
         true
     }
 
@@ -187,7 +220,7 @@ impl HashMapping {
     /// Save mappings to disk.
     ///
     /// Uses [`atomic_write`](crate::atomic_io::atomic_write) so a crash
-    /// mid-save can never leave a truncated SHA1↔BLAKE3 map behind — a torn
+    /// mid-save can never leave a truncated Git ID ↔ BLAKE3 map behind — a torn
     /// map silently breaks duplicate detection on the next import.
     pub fn save(&self) -> Result<(), RemoteError> {
         let mut lines = Vec::with_capacity(self.sha1_to_blake3.len());
@@ -230,11 +263,12 @@ impl HashMapping {
                 continue;
             };
             self.sha1_to_blake3.insert(sha1.to_string(), blake3);
-            self.blake3_to_sha1.insert(blake3, sha1.to_string());
+            self.blake3_to_sha1
+                .insert((blake3, sha1.len()), sha1.to_string());
         }
         if malformed > 0 {
             crate::logging::warn(&format!(
-                "{} malformed line(s) in {} — the SHA1↔BLAKE3 map may be damaged; \
+                "{} malformed line(s) in {} — the Git ID ↔ BLAKE3 map may be damaged; \
                  the next sync may re-import already-synced seals",
                 malformed,
                 self.map_path.display()
@@ -296,7 +330,7 @@ pub fn heal_sync_fuse_aliases(repo: &crate::repo::Repo, mapping: &mut HashMappin
         let Some(remote_tip) = leaf.meta.get("sync.remote_tip") else {
             continue;
         };
-        if leaf.merge_idxs.is_empty() || leaf.meta.get("git.sha1") == Some(remote_tip) {
+        if leaf.merge_idxs.is_empty() || imported_id(leaf) == Some(remote_tip) {
             continue;
         }
         let fuse_hash = leaf.hash();
@@ -305,7 +339,7 @@ pub fn heal_sync_fuse_aliases(repo: &crate::repo::Repo, mapping: &mut HashMappin
                 repo.get_leaf(idx)
                     .ok()
                     .flatten()
-                    .filter(|parent| parent.meta.get("git.sha1") == Some(remote_tip))
+                    .filter(|parent| imported_id(parent) == Some(remote_tip))
             });
             match imported_tip {
                 Some(parent) => mapping.insert(remote_tip, parent.hash()),
@@ -379,6 +413,22 @@ mod tests {
         assert_eq!(mapping.get_sha1(leaf), Some("aa".repeat(20).as_str()));
         assert_eq!(mapping.get_blake3(&"bb".repeat(20)), None);
         assert_eq!(mapping.len(), 1);
+    }
+
+    #[test]
+    fn git_ids_are_unique_per_object_format_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mapping = HashMapping::new(dir.path());
+        let leaf = B3Hash::digest(b"native seal");
+        for len in [40, 64] {
+            assert!(mapping.insert_identity(&"a".repeat(len), leaf));
+            assert!(!mapping.insert_identity(&"b".repeat(len), leaf));
+        }
+        mapping.save().unwrap();
+        let mut mapping = HashMapping::new(dir.path());
+        assert_eq!(mapping.get_git_id(leaf, 64), Some("a".repeat(64).as_str()));
+        mapping.remove_sha1(&"a".repeat(64));
+        assert_eq!(mapping.get_git_id(leaf, 40), Some("a".repeat(40).as_str()));
     }
 
     #[test]

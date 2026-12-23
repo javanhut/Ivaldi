@@ -1,7 +1,7 @@
 # Git Pack Writer (`git_pack_writer.rs`)
 
 Encodes a set of git objects into a v2 packfile, as accepted by
-`git-receive-pack`. Used by SSH push (see [`docs/ssh.md`](ssh.md)) to
+`git-receive-pack`. Used by HTTPS and SSH push (see [`docs/ssh.md`](ssh.md)) to
 serialize the output of [`git_export.rs`](git_export.md).
 
 This is **not** Ivaldi's native pack format (that lives in `src/pack.rs`
@@ -17,7 +17,7 @@ and is BLAKE3-keyed). This module is git-compatible only.
     <var-len header>            type:3 + size + continuation bits
     <zlib-deflated body>
 }
-<SHA-1 of all preceding bytes>   20 bytes
+<checksum of pack bytes>         20 bytes (SHA-1) or 32 bytes (SHA-256)
 ```
 
 ### Object header
@@ -39,11 +39,11 @@ bits 6-0 = next 7 bits of size
 
 We only emit base types (1/2/3/4); the writer never produces deltas.
 
-### SHA-1 trailer
+### Pack trailer
 
 The trailer covers everything from the magic through the last byte of
-the last zlib stream. The hasher is updated as bytes are appended to
-the buffer.
+the last zlib stream. The writer hashes that slice with the remote’s
+object hash algorithm. Ref update commands preceding the pack are excluded.
 
 ## What we don't do (yet)
 
@@ -56,42 +56,11 @@ the buffer.
   shipped at once. For repos in the millions of commits this would need
   rework; for typical use it's fine.
 
-## Round-trip verified by Ivaldi's own parser
+## Verification
 
-Confidence that the format is right comes from feeding our output back
-through `crate::git_remote::parse_packfile` (the parser used during
-`download` to import packs from GitHub). If parser → writer → parser
-preserves the object set, the wire format is sound.
-
-```rust
-let pack = git_pack_writer::write_pack(&objects)?;
-let parsed = git_remote::parse_packfile(&pack)?;
-// parsed[&sha1].data == original body
-```
-
-That is exactly what the unit test
-`round_trip_through_parser` asserts in `src/git_pack_writer.rs`.
-
-## Tests
-
-4 unit tests:
-
-- `round_trip_through_parser` — write a single blob, parse it back,
-  confirm body bytes match.
-- `header_encoding_round_trips_for_small_size` — single-byte header
-  for `size=5`, type=blob.
-- `header_encoding_for_larger_size_uses_continuation` — multi-byte
-  header for `size=200`, type=tree.
-- `empty_pack_has_just_header_plus_trailer` — 12 + 20 = 32 bytes for an
-  object-free pack.
-
-## Files
-
-- `src/git_pack_writer.rs` — `write_pack(objects)` plus
-  `encode_object_header`.
-- Reuses:
-  - `crate::git_export::GitObject` — the input type.
-  - `crate::git_remote::GitObjectKind` — the type-code enum.
-  - `crate::git_remote::git_object_id` — SHA-1 of `<type> <len>\0<body>`,
-    used by `git_export` (not the writer itself).
-- Crates: `flate2` (zlib), `sha1` (RustCrypto, hardware-accelerated).
+The SHA-1 writer tests in `src/git_pack_writer.rs` check object headers,
+empty packs, and round trips through Ivaldi’s parser.
+`sha256_wire_round_trip_and_incremental_push` in `src/push_identity_tests.rs`
+uses local Git processes to check a SHA-256 history transfer and a subsequent
+incremental push. It verifies the original commit ID and file contents, then
+runs `git fsck --strict`.

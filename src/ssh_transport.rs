@@ -164,8 +164,13 @@ impl SshClient {
     /// then closes the stream (no `want` lines sent).
     pub fn list_branch_refs(&self) -> Result<Vec<RemoteBranch>, GitRemoteError> {
         let session = self.spawn("git-upload-pack")?;
-        let (discovery, _stdin, child) = read_advertisement(session)?;
-        // Close stdin to terminate the upload-pack negotiation cleanly.
+        let (discovery, mut stdin, child) = read_advertisement(session)?;
+        // A flush in place of any `want`, then EOF, ends upload-pack cleanly;
+        // it would otherwise wait for our request forever.
+        stdin
+            .write_all(b"0000")
+            .map_err(|e| GitRemoteError::Io(e.to_string()))?;
+        drop(stdin);
         finish_child(child)?;
 
         let mut branches: Vec<RemoteBranch> = discovery
@@ -219,7 +224,12 @@ impl SshClient {
             .take()
             .ok_or_else(|| GitRemoteError::Io("ssh child has no stdout".into()))?;
         let spool_dir = self.spool_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let received = match crate::git_unpack::receive_pack(stdout, &spool_dir, pb.clone()) {
+        let received = match crate::git_unpack::receive_pack(
+            stdout,
+            &spool_dir,
+            pb.clone(),
+            head_sha.len() == 64,
+        ) {
             Ok(received) => received,
             Err(e) => {
                 pb.finish_and_clear();
@@ -255,10 +265,6 @@ impl SshClient {
         force: bool,
         include_tags: bool,
     ) -> Result<PushReport, GitRemoteError> {
-        use crate::git_pack_writer;
-        use crate::git_remote::{
-            ZERO_SHA1, nothing_to_push, parse_discovery, plan_push, receive_pack_commands,
-        };
         use crate::remote::HashMapping;
 
         // ---- Resolve local head.
@@ -284,7 +290,7 @@ impl SshClient {
             .ok_or_else(|| GitRemoteError::Io("ssh child has no stdout".into()))?;
         let stderr = child.stderr.take();
 
-        let adv_bytes = match read_until_flush_owned(&mut stdout) {
+        let adv_bytes = match read_until_flush(&mut stdout) {
             Ok(b) => b,
             Err(e) => {
                 drop(stdin);
@@ -303,15 +309,16 @@ impl SshClient {
         let discovery = crate::git_remote::parse_discovery(&adv_bytes)
             .map_err(|e| GitRemoteError::Protocol(format!("receive-pack advertisement: {}", e)))?;
 
-        let _ = parse_discovery; // silence unused-import in some build configs
-
-        // ---- Translate Ivaldi history (and any tags) to git objects.
-        // Shares `plan_push` with the HTTPS path so both agree on what the
-        // server already has, when a tag may move, and what "nothing to
-        // push" means.
         let mapping = HashMapping::new(&repo.ivaldi_dir);
-        let prepare_pb = crate::progress::spinner("Preparing incremental upload");
-        let plan = plan_push(
+        // As over HTTPS: the server may well accept a push that drops seals
+        // it holds, so the refusal has to happen here.
+        let target_ref = format!("refs/heads/{branch}");
+        if let Some(remote) = discovery.refs.iter().find(|r| r.name == target_ref) {
+            crate::git_remote::check_push_fast_forward(
+                repo, &mapping, branch, &remote.id, head_idx, force,
+            )?;
+        }
+        let plan = crate::git_remote::prepare_push(
             repo,
             branch,
             head_idx,
@@ -320,40 +327,8 @@ impl SshClient {
             include_tags,
             force,
         )?;
-        prepare_pb.finish_with_message(format!(
-            "Upload prepared ({} changed objects)",
-            plan.objects.len()
-        ));
-        if plan.updates.is_empty() {
-            return Err(nothing_to_push(&plan.skipped_tags));
-        }
-        let target_ref = format!("refs/heads/{}", branch);
-        let branch_new_sha1 = plan
-            .updates
-            .iter()
-            .find(|(name, _, _)| *name == target_ref)
-            .map(|(_, _, new)| new.clone());
-        let _ = ZERO_SHA1;
-
-        // For non-force pushes receive-pack itself is the source of truth on
-        // fast-forward: a non-FF branch update comes back as `ng`. `force`
-        // reaches `plan_push`, which is where it decides whether a tag that
-        // already exists remotely may be moved.
-
-        // ---- Send commands + flush + packfile.
         stdin
-            .write_all(&receive_pack_commands(&plan.updates))
-            .map_err(|e| GitRemoteError::Io(e.to_string()))?;
-
-        let mut object_refs: Vec<&crate::git_export::GitObject> = plan.objects.values().collect();
-        // Stable order — receivers don't care, but determinism helps debugging.
-        object_refs.sort_by_key(|o| o.sha1);
-        let pack_pb = crate::progress::spinner("Compressing upload pack");
-        let pack = git_pack_writer::write_pack(&object_refs)
-            .map_err(|e| GitRemoteError::Protocol(e.to_string()))?;
-        pack_pb.finish_with_message(format!("Pack ready ({} bytes)", pack.len()));
-        stdin
-            .write_all(&pack)
+            .write_all(&plan.body)
             .map_err(|e| GitRemoteError::Io(e.to_string()))?;
         stdin
             .flush()
@@ -387,7 +362,7 @@ impl SshClient {
         if report.unpack_ok
             && report.refs.iter().all(|r| r.error.is_none())
             // None when only tags moved — there is then no new tip to map.
-            && let Some(new_sha1_hex) = branch_new_sha1
+            && let Some(new_sha1_hex) = plan.branch_tip
         {
             crate::git_remote::record_pushed_tip(repo, head_idx, &new_sha1_hex);
         }
@@ -445,13 +420,15 @@ fn read_advertisement(
         .stdin
         .take()
         .ok_or_else(|| GitRemoteError::Io("ssh child has no stdin".into()))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| GitRemoteError::Io("ssh child has no stdout".into()))?;
 
-    match read_until_flush(stdout) {
+    match read_until_flush(&mut stdout) {
         Ok(bytes) => {
+            // The pack of a fetch follows on the same stream.
+            child.stdout = Some(stdout);
             let discovery = parse_discovery(&bytes)?;
             Ok((discovery, stdin, child))
         }
@@ -475,11 +452,10 @@ fn read_advertisement(
     }
 }
 
-/// Like [`read_until_flush`] but takes a mutable reference so the caller
-/// keeps the underlying handle for subsequent reads (the receive-pack
-/// flow needs stdout twice: once for the advertisement, then again for
-/// the report-status response).
-fn read_until_flush_owned(stdout: &mut ChildStdout) -> Result<Vec<u8>, GitRemoteError> {
+/// Read pkt-lines until (and including) the first `0000` flush. Returns the
+/// raw bytes for `parse_discovery` to consume. Borrows the stream because what
+/// follows on it is still needed: the pack of a fetch, a push's report-status.
+fn read_until_flush(stdout: &mut ChildStdout) -> Result<Vec<u8>, GitRemoteError> {
     let mut buf = Vec::new();
     let mut header = [0u8; 4];
     loop {
@@ -496,43 +472,6 @@ fn read_until_flush_owned(stdout: &mut ChildStdout) -> Result<Vec<u8>, GitRemote
             .map_err(|_| GitRemoteError::Protocol("invalid pkt-line length".into()))?;
         if len == 0 {
             return Ok(buf);
-        }
-        if len < 4 {
-            return Err(GitRemoteError::Protocol(format!(
-                "pkt-line length {} too small",
-                len
-            )));
-        }
-        let payload_len = len - 4;
-        let mut payload = vec![0u8; payload_len];
-        stdout
-            .read_exact(&mut payload)
-            .map_err(|e| GitRemoteError::Io(e.to_string()))?;
-        buf.extend_from_slice(&payload);
-    }
-}
-
-/// Read pkt-lines until (and including) the first `0000` flush. Returns the
-/// raw bytes for `parse_discovery` to consume.
-fn read_until_flush(mut stdout: ChildStdout) -> Result<Vec<u8>, GitRemoteError> {
-    let mut buf = Vec::new();
-    let mut header = [0u8; 4];
-    loop {
-        if let Err(e) = stdout.read_exact(&mut header) {
-            // EOF before flush — treat as protocol error rather than IO so
-            // the user sees a sensible message.
-            return Err(GitRemoteError::Protocol(format!(
-                "ssh stream ended without ref-advertisement flush ({})",
-                e
-            )));
-        }
-        buf.extend_from_slice(&header);
-        let len_str = std::str::from_utf8(&header)
-            .map_err(|_| GitRemoteError::Protocol("invalid pkt-line length".into()))?;
-        let len = usize::from_str_radix(len_str, 16)
-            .map_err(|_| GitRemoteError::Protocol("invalid pkt-line length".into()))?;
-        if len == 0 {
-            return Ok(buf); // flush
         }
         if len < 4 {
             return Err(GitRemoteError::Protocol(format!(
@@ -662,5 +601,40 @@ mod tests {
         };
         let pre = t.ssh_command_prefix();
         assert!(!pre.iter().any(|a| a == "-p"));
+    }
+
+    /// The pack follows the advertisement on the same stream. Dropping stdout
+    /// after the advertisement made every SSH fetch fail.
+    #[test]
+    fn stdout_survives_the_advertisement() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=T", "-c", "user.email=t@x"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let child = Command::new("git")
+            .arg("upload-pack")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (discovery, mut stdin, child) = read_advertisement(child).unwrap();
+        assert!(discovery.refs.iter().any(|r| r.name == "refs/heads/main"));
+        assert!(child.stdout.is_some());
+        stdin.write_all(b"0000").unwrap();
+        drop(stdin);
+        finish_child(child).unwrap();
     }
 }

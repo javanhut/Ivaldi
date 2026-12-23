@@ -10,7 +10,7 @@ peer-to-peer).
 | File | Contents |
 |------|----------|
 | `sync/mod.rs` | `SyncError`, `RemoteFetcher`, download/scout/harvest, shared helpers, re-exports |
-| `sync/upload.rs` | `upload` and its per-step helpers |
+| `sync/upload.rs` | `upload`: push to GitHub, integrating incoming seals first |
 | `sync/import.rs` | `import_full_history(_into)` and its phase helpers |
 | `sync/timeline_sync.rs` | `sync_timeline` (fast-forward and diverged-merge paths) |
 
@@ -63,10 +63,13 @@ appears at HTTPS / SSH boundaries.
 Authentication is **optional** for read operations on public repos
 (`download`, `scout`, `harvest` over HTTPS). SSH uses your system SSH
 agent. P2P uses each user's ed25519 identity. See [auth.md](auth.md),
-[ssh.md](ssh.md), and [p2p.md](p2p.md) for the per-transport details.
+[ssh.md](ssh.md), [p2p.md](p2p.md) and [hub.md](hub.md) for the per-transport
+details.
 
 ## Transport dispatch — `RemoteFetcher`
 
+`Transport::Peer` portals (`hub://` and `ivaldi://`) go to `sync::hub`, which
+has its own `scout`, `harvest`, `sync` and `upload`. For the Git transports,
 `scout`, `scout_with_status`, and `harvest` all take a `&Portal` and
 internally build a `RemoteFetcher` based on `portal.transport()`:
 
@@ -88,9 +91,10 @@ For `download` and `upload`, dispatch happens at the CLI layer
 
 | Portal transport | `download` calls | `upload` calls |
 |---|---|---|
-| `Https` | `sync::download` | `sync::upload` (REST API) |
+| `Https` | `sync::download` | `sync::upload` (git pack) |
 | `Ssh(target)` | `sync::download_ssh` | `SshClient::push_repo` (git pack) |
-| `Peer(url)` | `p2p::fetch_into` | `p2p::push_to` |
+| `Peer(url)` on a hub | `p2p::fetch_into` | `sync::hub::upload` |
+| `Peer(url)` to an `ivaldi serve` | `p2p::fetch_into` | `p2p::push_to` |
 
 ## Commands
 
@@ -134,13 +138,23 @@ anonymous retry.
 ```bash
 ivaldi upload [branch] [--force]
 ```
-1. Reads head commit tree
-2. Creates blobs on GitHub (base64 upload)
-3. Creates Git tree from blob SHAs
-4. Creates Git commit pointing to tree
-5. Updates branch reference (or creates new branch)
+1. Reads the remote's advertised refs
+2. If the remote has seals the timeline lacks, integrates them (below)
+3. Sends the missing objects as one pack over `git-receive-pack`, which also
+   moves (or creates) the branch
 
 **Requires authentication** (`ivaldi auth login` or `GITHUB_TOKEN`).
+
+Remote seals that arrived since the last sync (`sync/upload.rs`) are brought
+in as `ivaldi sync --yes` would, then the result is pushed: the timeline is
+fast-forwarded if it has no seals of its own, fused otherwise. This matters for
+repositories whose CI commits back after each push. Colliding changes are asked
+about in a terminal and refused without one. Nothing is integrated over
+unsealed work, or into a timeline that is not checked out. `ivaldi oops` takes
+the integration back off locally.
+
+This applies to GitHub portals. SSH and generic HTTPS portals refuse the push
+instead; `ivaldi harvest <timeline>` brings the remote seals in.
 
 ### Scout
 ```bash
@@ -155,6 +169,16 @@ ivaldi harvest branch-a branch-b
 ```
 Downloads specific branches into CAS and creates local timelines. Works on
 public repos without auth.
+
+A timeline that already exists locally only moves forward; local seals are
+never dropped from it:
+
+- Remote ahead: the timeline is fast-forwarded. If it is checked out, its files
+  move with it, which requires a clean working directory.
+- Local ahead: nothing changes.
+- Diverged: the timeline is left alone and the remote seals are parked on
+  `__sync_<timeline>`. `ivaldi fuse __sync_<timeline>` combines the two and
+  removes the scratch timeline.
 
 Only what is missing is transferred. Harvest offers the server the git id of
 every local seal that has one (`have` lines — timeline heads first, then

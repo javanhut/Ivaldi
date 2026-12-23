@@ -65,6 +65,7 @@ bit of the length prefix marks the last chunk). Payloads are protobuf-encoded
 |---|---|---|
 | C→S | `ListTimelines` | Ask the server which timelines it serves |
 | S→C | `Timelines { names }` | Reply with timeline names |
+| C→S | `ListSeals { timeline }` | Ask for a timeline's seal records without contents; only sent to a server advertising `list-seals` |
 | C→S | `WantTimeline { timeline, have }` | "Send me everything reachable from <timeline>; I already have these blake3s" |
 | S→C | `Bundle { leaves, blobs }` | Chunk of leaves + tree-nodes + blobs (server may send several) |
 | S→C | `Done { head_b3_hex }` | End of stream; carries the tip's BLAKE3 |
@@ -77,7 +78,11 @@ bit of the length prefix marks the last chunk). Payloads are protobuf-encoded
 | S→C | `PushRejected { reason }` | Verification failure |
 | S→C | `Error { message }` | Logical (not transport) error |
 
-Hello negotiates protocol version 3. Both peers must run this version;
+`Hello` carries the version, the hosted repository wanted and its expected
+owner (for [hubs](hub.md)), and the optional requests each side answers.
+Unknown fields are ignored, so those additions need no version change.
+
+Hello negotiates protocol version 4. Both peers must run this version;
 older peers fail with an explicit version mismatch. The Noise prologue
 remains `ivaldi/2` because the protobuf framing has not changed.
 
@@ -145,6 +150,14 @@ URL forms:
 - `ivaldi://host` — defaults to port 9418, server's default timeline
 - `ivaldi://host:9999` — custom port
 - `ivaldi://host:9999/main` — pin a specific timeline
+- `hub://host[:port]/owner/repo[/timeline]` — a repository on a hub, see
+  [hub.md](hub.md)
+
+Without a timeline, `download` takes `main` if the server has it.
+
+With an `ivaldi://` portal, `scout`, `harvest` and `sync` read from the peer the
+same way they do from a hub. `upload` differs: a peer files the push under
+`peers/` for its owner to fuse.
 
 ### TOFU policy
 

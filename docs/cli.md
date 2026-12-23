@@ -32,13 +32,13 @@ Command-line interface for Ivaldi VCS, built with `clap`.
 | `exclude <patterns>` | | Add to .ivaldiignore |
 | `skip <paths>` / `skip --list` | | Temporarily exclude paths from staging (repo-local, never committed or pushed) |
 | `unskip <paths>` | | Stop excluding paths from staging |
-| `portal add/list/remove/set-default` | | Manage remotes (HTTPS / SSH / `ivaldi://`); the default portal is the upload/sync target |
+| `portal add/list/remove/set-default` | | Manage remotes (HTTPS / SSH / `hub://` / `ivaldi://`); the default portal is the upload/sync target |
 | `auth login/status/logout [--gitlab]` | | OAuth (GitHub or GitLab device flow) |
-| `download <url>` | | Clone via HTTPS / SSH / `ivaldi://` (auto-detected from URL) |
-| `upload [--portal P]` | | Push via HTTPS / SSH / `ivaldi://` (auto-detected from portal; default portal unless `--portal` names one) |
-| `scout` | | Discover remote branches (HTTPS / SSH) |
-| `harvest <name>` | | Fetch specific branches (HTTPS / SSH) |
-| `sync [branch] [--force] [--portal P]` | | Pull remote changes, delta only (HTTPS; `--force` discards uncommitted changes instead of refusing). If local and remote have diverged they are fused — line by line — and true collisions are asked about, in the same command ([resolve.md](resolve.md)). Undo with `oops` |
+| `download <url>` | | Clone via HTTPS / SSH / `hub://` / `ivaldi://` (auto-detected from URL) |
+| `upload [--portal P]` | | Push via HTTPS / SSH / `hub://` / `ivaldi://` (auto-detected from portal; default portal unless `--portal` names one) |
+| `scout` | | Discover remote timelines (HTTPS / SSH / `hub://` / `ivaldi://`) |
+| `harvest <name>` | | Fetch specific timelines (HTTPS / SSH / `hub://` / `ivaldi://`) |
+| `sync [branch] [--force] [--portal P]` | | Pull remote changes, delta only (GitHub, `hub://`, `ivaldi://`; `--force` discards uncommitted changes instead of refusing). If local and remote have diverged they are fused — line by line — and true collisions are asked about, in the same command ([resolve.md](resolve.md)). Undo with `oops` |
 | `sync --prefer mine\|theirs\|both` | | Settle every collision that way, without asking (required when there is no terminal) |
 | `sync --markers` | | Resolve by hand instead: write conflict markers, leave the merge open for `fuse --continue` / `--abort` |
 | `serve [--bind addr:port]` | | Run an `ivaldi://` peer server |
@@ -132,6 +132,7 @@ ivaldi portal add https://github.com/owner/repo.git          # explicit HTTPS
 ivaldi portal add git@github.com:owner/repo.git              # SSH (uses your SSH agent)
 ivaldi portal add ssh://git@gitea.example.com:2222/team/proj.git
 ivaldi portal add ivaldi://10.0.0.5:9418                     # peer-to-peer
+ivaldi portal add hub://hub.example.com/raven/atmo           # hosted on a hub (hub.md)
 ivaldi portal list
 
 # Download — same URL forms work; transport picked automatically
@@ -139,6 +140,7 @@ ivaldi download torvalds/linux                               # HTTPS, anonymous
 ivaldi download https://github.com/rust-lang/book/tree/main  # /tree/<branch> selects branch
 ivaldi download git@example.com:team/repo.git                # SSH
 ivaldi download ivaldi://alice.local:9418/main               # P2P
+ivaldi download hub://hub.example.com/raven/atmo             # hub; sets up the portal too
 
 # GitLab OAuth (HTTPS only — works for SaaS gitlab.com and self-hosted)
 ivaldi auth login --gitlab
