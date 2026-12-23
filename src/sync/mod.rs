@@ -24,6 +24,7 @@ use crate::workspace::{Workspace, remove_worktree_file};
 mod import;
 mod relocate;
 mod timeline_sync;
+mod upload;
 
 pub use import::{ImportResult, import_full_history, parse_iso8601_to_unix};
 pub use relocate::{PortalRelocation, refresh_portal};
@@ -31,6 +32,7 @@ pub(crate) use timeline_sync::{
     CheckoutJournal, SYNC_CHECKOUT, SYNC_CHECKOUT_PENDING, finish_interrupted_checkout,
 };
 pub use timeline_sync::{SyncResult, sync_timeline};
+pub use upload::{UploadOutcome, upload};
 
 pub use crate::resolve::Collisions;
 
@@ -440,7 +442,21 @@ pub fn scout_with_status(
         .collect())
 }
 
+/// One timeline brought in by [`harvest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Harvested {
+    pub timeline: String,
+    /// Set when the local timeline has seals the remote lacks and vice versa:
+    /// the local timeline was left alone and the remote seals are on this
+    /// scratch timeline, ready to be fused.
+    pub parked_on: Option<String>,
+}
+
 /// Harvest — bring specific remote branches into local timelines.
+///
+/// A timeline that already exists locally only ever moves forward. Local
+/// seals the remote does not have are never dropped from it; see
+/// [`Harvested::parked_on`].
 ///
 /// Only what is missing is transferred: the seals already held are offered
 /// to the server as `have`s, and a branch whose tip is already sealed here
@@ -450,7 +466,7 @@ pub fn harvest(
     repo: &mut Repo,
     portal: &Portal,
     timeline_names: &[String],
-) -> Result<Vec<String>, SyncError> {
+) -> Result<Vec<Harvested>, SyncError> {
     let fetcher = RemoteFetcher::for_portal(portal, client.token());
     let branches = fetcher.list_branch_refs(&portal.owner, &portal.repo)?;
 
@@ -476,7 +492,9 @@ pub fn harvest(
             RemoteTimelineState::LocalOnly => eprintln!("  Local state: local only"),
         }
 
-        let import = harvest_branch(&fetcher, repo, portal, branch, &mapping)?;
+        let (import, parked_on) = land_branch(repo, branch, |repo, onto| {
+            harvest_branch(&fetcher, repo, portal, branch, &mapping, onto)
+        })?;
         if import.commits_skipped > 0 {
             eprintln!(
                 "  {} new commits imported ({} already present)",
@@ -486,19 +504,47 @@ pub fn harvest(
             eprintln!("  {} commits imported", import.commits_imported);
         }
 
-        harvested.push(target_name.clone());
+        harvested.push(Harvested {
+            timeline: target_name.clone(),
+            parked_on,
+        });
     }
 
     Ok(harvested)
 }
 
-/// Fetch and import one branch, transferring as little as possible.
+/// Run `import` for `branch` and land the result on the local timeline of the
+/// same name. The importer points the timeline it is given at the remote tip,
+/// so an existing timeline is never handed to it directly: the seals go to a
+/// scratch timeline first and [`timeline_sync::land_harvest`] reconciles.
+fn land_branch(
+    repo: &mut Repo,
+    branch: &RemoteBranch,
+    import: impl FnOnce(&mut Repo, &str) -> Result<ImportResult, SyncError>,
+) -> Result<(ImportResult, Option<String>), SyncError> {
+    if repo.get_timeline_head(&branch.name)?.is_none() {
+        return Ok((import(repo, &branch.name)?, None));
+    }
+    let scratch = timeline_sync::allocate_temp_timeline(repo, &branch.name)?;
+    let landed = import(repo, &scratch).and_then(|imported| {
+        let parked = timeline_sync::land_harvest(repo, &branch.name, &scratch, &branch.sha1)?;
+        Ok((imported, parked))
+    });
+    if !matches!(&landed, Ok((_, Some(parked))) if *parked == scratch) {
+        timeline_sync::cleanup_temp_timeline(repo, &scratch);
+    }
+    landed
+}
+
+/// Fetch one branch and import it onto the local timeline `onto`,
+/// transferring as little as possible.
 fn harvest_branch(
     fetcher: &RemoteFetcher,
     repo: &mut Repo,
     portal: &Portal,
     branch: &RemoteBranch,
     mapping: &HashMapping,
+    onto: &str,
 ) -> Result<ImportResult, SyncError> {
     let local = local_git_history(repo, mapping);
 
@@ -507,7 +553,7 @@ fn harvest_branch(
     // timeline at that seal.
     if local.sealed.contains(&branch.sha1) {
         let nothing = FetchResult {
-            branch: branch.name.clone(),
+            branch: onto.to_string(),
             head_sha: branch.sha1.clone(),
             refs: Vec::new(),
             objects: Default::default(),
@@ -518,13 +564,14 @@ fn harvest_branch(
     }
 
     let negotiated = !local.negotiation.is_empty();
-    let fetch = fetcher.fetch_repo(
+    let mut fetch = fetcher.fetch_repo(
         &portal.owner,
         &portal.repo,
         Some(&branch.name),
         &repo.ivaldi_dir,
         local.negotiation,
     )?;
+    fetch.branch = onto.to_string();
     match git_remote::import_fetch_result(repo, &fetch) {
         // Our haves promised objects the local store turned out not to hold
         // (pruned by gc, or sealed by a build that didn't record them). The
@@ -536,13 +583,14 @@ fn harvest_branch(
                 kind, sha
             ));
             drop(fetch);
-            let full = fetcher.fetch_repo(
+            let mut full = fetcher.fetch_repo(
                 &portal.owner,
                 &portal.repo,
                 Some(&branch.name),
                 &repo.ivaldi_dir,
                 Negotiation::default(),
             )?;
+            full.branch = onto.to_string();
             Ok(git_remote::import_fetch_result(repo, &full)?)
         }
         other => Ok(other?),

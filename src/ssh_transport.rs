@@ -164,8 +164,13 @@ impl SshClient {
     /// then closes the stream (no `want` lines sent).
     pub fn list_branch_refs(&self) -> Result<Vec<RemoteBranch>, GitRemoteError> {
         let session = self.spawn("git-upload-pack")?;
-        let (discovery, _stdin, child) = read_advertisement(session)?;
-        // Close stdin to terminate the upload-pack negotiation cleanly.
+        let (discovery, mut stdin, child) = read_advertisement(session)?;
+        // A flush in place of any `want`, then EOF, ends upload-pack cleanly;
+        // it would otherwise wait for our request forever.
+        stdin
+            .write_all(b"0000")
+            .map_err(|e| GitRemoteError::Io(e.to_string()))?;
+        drop(stdin);
         finish_child(child)?;
 
         let mut branches: Vec<RemoteBranch> = discovery
@@ -285,7 +290,7 @@ impl SshClient {
             .ok_or_else(|| GitRemoteError::Io("ssh child has no stdout".into()))?;
         let stderr = child.stderr.take();
 
-        let adv_bytes = match read_until_flush_owned(&mut stdout) {
+        let adv_bytes = match read_until_flush(&mut stdout) {
             Ok(b) => b,
             Err(e) => {
                 drop(stdin);
@@ -305,6 +310,14 @@ impl SshClient {
             .map_err(|e| GitRemoteError::Protocol(format!("receive-pack advertisement: {}", e)))?;
 
         let mapping = HashMapping::new(&repo.ivaldi_dir);
+        // As over HTTPS: the server may well accept a push that drops seals
+        // it holds, so the refusal has to happen here.
+        let target_ref = format!("refs/heads/{branch}");
+        if let Some(remote) = discovery.refs.iter().find(|r| r.name == target_ref) {
+            crate::git_remote::check_push_fast_forward(
+                repo, &mapping, branch, &remote.id, head_idx, force,
+            )?;
+        }
         let plan = crate::git_remote::prepare_push(
             repo,
             branch,
@@ -407,13 +420,15 @@ fn read_advertisement(
         .stdin
         .take()
         .ok_or_else(|| GitRemoteError::Io("ssh child has no stdin".into()))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| GitRemoteError::Io("ssh child has no stdout".into()))?;
 
-    match read_until_flush(stdout) {
+    match read_until_flush(&mut stdout) {
         Ok(bytes) => {
+            // The pack of a fetch follows on the same stream.
+            child.stdout = Some(stdout);
             let discovery = parse_discovery(&bytes)?;
             Ok((discovery, stdin, child))
         }
@@ -437,11 +452,10 @@ fn read_advertisement(
     }
 }
 
-/// Like [`read_until_flush`] but takes a mutable reference so the caller
-/// keeps the underlying handle for subsequent reads (the receive-pack
-/// flow needs stdout twice: once for the advertisement, then again for
-/// the report-status response).
-fn read_until_flush_owned(stdout: &mut ChildStdout) -> Result<Vec<u8>, GitRemoteError> {
+/// Read pkt-lines until (and including) the first `0000` flush. Returns the
+/// raw bytes for `parse_discovery` to consume. Borrows the stream because what
+/// follows on it is still needed: the pack of a fetch, a push's report-status.
+fn read_until_flush(stdout: &mut ChildStdout) -> Result<Vec<u8>, GitRemoteError> {
     let mut buf = Vec::new();
     let mut header = [0u8; 4];
     loop {
@@ -458,43 +472,6 @@ fn read_until_flush_owned(stdout: &mut ChildStdout) -> Result<Vec<u8>, GitRemote
             .map_err(|_| GitRemoteError::Protocol("invalid pkt-line length".into()))?;
         if len == 0 {
             return Ok(buf);
-        }
-        if len < 4 {
-            return Err(GitRemoteError::Protocol(format!(
-                "pkt-line length {} too small",
-                len
-            )));
-        }
-        let payload_len = len - 4;
-        let mut payload = vec![0u8; payload_len];
-        stdout
-            .read_exact(&mut payload)
-            .map_err(|e| GitRemoteError::Io(e.to_string()))?;
-        buf.extend_from_slice(&payload);
-    }
-}
-
-/// Read pkt-lines until (and including) the first `0000` flush. Returns the
-/// raw bytes for `parse_discovery` to consume.
-fn read_until_flush(mut stdout: ChildStdout) -> Result<Vec<u8>, GitRemoteError> {
-    let mut buf = Vec::new();
-    let mut header = [0u8; 4];
-    loop {
-        if let Err(e) = stdout.read_exact(&mut header) {
-            // EOF before flush — treat as protocol error rather than IO so
-            // the user sees a sensible message.
-            return Err(GitRemoteError::Protocol(format!(
-                "ssh stream ended without ref-advertisement flush ({})",
-                e
-            )));
-        }
-        buf.extend_from_slice(&header);
-        let len_str = std::str::from_utf8(&header)
-            .map_err(|_| GitRemoteError::Protocol("invalid pkt-line length".into()))?;
-        let len = usize::from_str_radix(len_str, 16)
-            .map_err(|_| GitRemoteError::Protocol("invalid pkt-line length".into()))?;
-        if len == 0 {
-            return Ok(buf); // flush
         }
         if len < 4 {
             return Err(GitRemoteError::Protocol(format!(
@@ -624,5 +601,40 @@ mod tests {
         };
         let pre = t.ssh_command_prefix();
         assert!(!pre.iter().any(|a| a == "-p"));
+    }
+
+    /// The pack follows the advertisement on the same stream. Dropping stdout
+    /// after the advertisement made every SSH fetch fail.
+    #[test]
+    fn stdout_survives_the_advertisement() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=T", "-c", "user.email=t@x"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let child = Command::new("git")
+            .arg("upload-pack")
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (discovery, mut stdin, child) = read_advertisement(child).unwrap();
+        assert!(discovery.refs.iter().any(|r| r.name == "refs/heads/main"));
+        assert!(child.stdout.is_some());
+        stdin.write_all(b"0000").unwrap();
+        drop(stdin);
+        finish_child(child).unwrap();
     }
 }

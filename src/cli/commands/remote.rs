@@ -614,9 +614,29 @@ fn report_skipped_tags(report: &crate::git_remote::PushReport) {
     }
 }
 
+/// The error for incoming seals that collide with local ones when there is
+/// nobody to ask.
+fn unattended_collisions(files: &[String]) -> String {
+    let mut lines = vec![format!(
+        "{} file(s) changed both here and on the remote in ways that collide, and \
+         there is no terminal to ask which to keep:",
+        files.len()
+    )];
+    lines.extend(files.iter().map(|f| format!("  {f}")));
+    lines.push(
+        "\nNothing was integrated. Choose how to settle them:\n  \
+         ivaldi sync --prefer mine|theirs|both   settle every collision that way\n  \
+         ivaldi sync --markers                   write conflict markers, resolve by hand\n  \
+         ivaldi sync                             from a terminal, to be asked one at a time"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
 pub(super) fn cmd_upload(args: UploadArgs, quiet: bool) -> Result<(), String> {
     use crate::github::GitHubClient;
     use crate::portal::Transport;
+    use crate::sync;
 
     let mut repo = open_repo()?;
 
@@ -791,16 +811,49 @@ pub(super) fn cmd_upload(args: UploadArgs, quiet: bool) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| repo.current_timeline().unwrap_or_else(|_| "main".into()));
 
-    let report = crate::git_remote::SmartHttpClient::new(client.token())
-        .push_repo(
-            &mut repo,
-            &portal.owner,
-            &portal.repo,
-            &timeline,
-            args.force,
-            args.tags,
-        )
-        .map_err(|e| e.to_string())?;
+    let mut resolver = make_resolver(None);
+    let collisions = match resolver.as_deref_mut() {
+        Some(resolver) => sync::Collisions::Ask(resolver),
+        None => sync::Collisions::Refuse,
+    };
+    let outcome = sync::upload(
+        &client,
+        &mut repo,
+        &portal.owner,
+        &portal.repo,
+        &timeline,
+        args.force,
+        args.tags,
+        collisions,
+    )
+    .map_err(|e| match e {
+        sync::SyncError::Collisions(files) => format!(
+            "{}\n\nThen run 'ivaldi upload' again.",
+            unattended_collisions(&files)
+        ),
+        // A push error reads the same whichever transport raised it.
+        sync::SyncError::GitRemote(e) => e.to_string(),
+        e => e.to_string(),
+    })?;
+
+    if let Some(integrated) = outcome.integrated.filter(|r| !r.no_changes && !quiet) {
+        println!(
+            "The remote had new seals; {} '{}' ({} file(s) updated).",
+            if integrated.was_fused {
+                "fused them into"
+            } else {
+                "fast-forwarded"
+            },
+            timeline,
+            integrated.added.len() + integrated.modified.len() + integrated.deleted.len()
+        );
+    }
+    let Some(report) = outcome.report else {
+        if !quiet {
+            println!("Timeline '{timeline}' has no seals of its own to push.");
+        }
+        return Ok(());
+    };
 
     if !report.unpack_ok {
         return Err(format!(
@@ -891,9 +944,27 @@ pub(super) fn cmd_harvest(args: HarvestArgs, quiet: bool) -> Result<(), String> 
     let harvested =
         sync::harvest(&client, &mut repo, &portal, &args.timelines).map_err(|e| e.to_string())?;
 
-    if !quiet {
-        for name in &harvested {
-            println!("Harvested timeline: {}", name);
+    let current = repo.current_timeline().map_err(|e| e.to_string())?;
+    for sync::Harvested {
+        timeline,
+        parked_on,
+    } in &harvested
+    {
+        // Not gated on `quiet`: the harvested seals are not on the timeline
+        // the user asked for until they act on this.
+        if let Some(parked) = parked_on {
+            println!(
+                "Timeline '{timeline}' has seals the remote does not, so it was left as it is. \
+                 The remote seals are on '{parked}'."
+            );
+            let switch = if *timeline == current {
+                String::new()
+            } else {
+                format!("ivaldi timeline switch {timeline}, then ")
+            };
+            println!("  To bring them together: {switch}ivaldi fuse {parked}");
+        } else if !quiet {
+            println!("Harvested timeline: {timeline}");
         }
     }
     Ok(())
@@ -1008,20 +1079,7 @@ pub(super) fn cmd_sync(args: SyncArgs, quiet: bool) -> Result<(), String> {
             return Ok(());
         }
         Err(sync::SyncError::Collisions(files)) => {
-            let mut lines = vec![format!(
-                "{} file(s) changed both here and on the remote in ways that collide, and \
-                 there is no terminal to ask which to keep:",
-                files.len()
-            )];
-            lines.extend(files.iter().map(|f| format!("  {f}")));
-            lines.push(
-                "\nNothing was integrated. Choose how to settle them:\n  \
-                 ivaldi sync --prefer mine|theirs|both   settle every collision that way\n  \
-                 ivaldi sync --markers                   write conflict markers, resolve by hand\n  \
-                 ivaldi sync                             from a terminal, to be asked one at a time"
-                    .to_string(),
-            );
-            return Err(lines.join("\n"));
+            return Err(unattended_collisions(&files));
         }
         // Declining is a clean outcome, not a failure: nothing was mutated.
         Err(sync::SyncError::Declined) => {

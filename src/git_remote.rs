@@ -1044,7 +1044,7 @@ pub(crate) fn receive_pack_commands(updates: &[(String, String, String)]) -> Vec
     out
 }
 
-/// Refuse a non-fast-forward smart-HTTP push unless `force` is set.
+/// Refuse a non-fast-forward push (smart-HTTP or SSH) unless `force` is set.
 ///
 /// `old_sha1` is the remote's advertised tip for the branch (known non-zero
 /// by the caller). The push is a fast-forward only if that tip maps — via
@@ -1053,7 +1053,7 @@ pub(crate) fn receive_pack_commands(updates: &[(String, String, String)]) -> Vec
 /// mapped-but-diverged tip) would overwrite remote seals on hosts that
 /// permit non-fast-forward updates. Runs entirely locally, BEFORE any bytes
 /// are POSTed.
-fn check_push_fast_forward(
+pub(crate) fn check_push_fast_forward(
     repo: &crate::repo::Repo,
     mapping: &crate::remote::HashMapping,
     branch: &str,
@@ -1075,11 +1075,10 @@ fn check_push_fast_forward(
         None => false,
     };
     if !is_ff {
-        return Err(GitRemoteError::Protocol(format!(
-            "remote timeline '{}' has seals you do not have (remote tip {}) — \
-             run 'ivaldi harvest' to sync first, or pass --force to overwrite remote history",
-            branch, old_sha1
-        )));
+        return Err(GitRemoteError::NonFastForward {
+            branch: branch.to_string(),
+            remote_tip: old_sha1.to_string(),
+        });
     }
     Ok(())
 }
@@ -2010,6 +2009,14 @@ pub enum GitRemoteError {
     Http { status: u16, message: String },
     #[error("{0}")]
     Protocol(String),
+    /// The remote branch holds seals the pushed timeline does not. Typed, so
+    /// `sync::upload` can integrate them and push again.
+    #[error(
+        "remote timeline '{branch}' has seals you do not have (remote tip {remote_tip}) — \
+         run 'ivaldi harvest {branch}' to bring them in (your own seals are kept), \
+         or pass --force to overwrite remote history"
+    )]
+    NonFastForward { branch: String, remote_tip: String },
     /// An object the fetched history needs is neither in the pack nor in the
     /// local store. After a negotiated fetch this means the server left out
     /// something our `have` lines claimed; the caller can retry without them.

@@ -294,9 +294,21 @@ impl RemoteView {
                     let (owner, repo_name) = (portal.owner.clone(), portal.repo.clone());
                     let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
                     let timeline = repo.current_timeline().map_err(|e| e.to_string())?;
-                    let report = crate::git_remote::SmartHttpClient::new(client.token())
-                        .push_repo(&mut repo, &owner, &repo_name, &timeline, false, false)
-                        .map_err(|e| e.to_string())?;
+                    // As in `do_sync`, collisions are parked for the Fuse tab.
+                    let outcome = crate::sync::upload(
+                        &client,
+                        &mut repo,
+                        &owner,
+                        &repo_name,
+                        &timeline,
+                        false,
+                        false,
+                        crate::sync::Collisions::Park,
+                    )
+                    .map_err(sync_error_message)?;
+                    let Some(report) = outcome.report else {
+                        return Ok(format!("{timeline} fast-forwarded; nothing to push"));
+                    };
                     if !report.unpack_ok {
                         return Err(format!(
                             "remote rejected pack: {}",
@@ -353,7 +365,7 @@ impl RemoteView {
                     //
                     // Nor can it ask about collisions. Park the fetched seals
                     // instead and send the user to the Fuse tab, which can.
-                    match crate::sync::sync_timeline(
+                    crate::sync::sync_timeline(
                         &client,
                         &mut repo,
                         &owner,
@@ -362,16 +374,9 @@ impl RemoteView {
                         &mut |_, _| true,
                         false,
                         crate::sync::Collisions::Park,
-                    ) {
-                        Ok(_) => Ok("Sync complete".to_string()),
-                        Err(crate::sync::SyncError::Parked { timeline, files }) => Err(format!(
-                            "Remote changes collide with yours in {} file(s); nothing was \
-                             integrated. Open the Fuse tab and fuse '{}' to choose.",
-                            files.len(),
-                            timeline
-                        )),
-                        Err(e) => Err(e.to_string()),
-                    }
+                    )
+                    .map(|_| "Sync complete".to_string())
+                    .map_err(sync_error_message)
                 })();
                 let _ = tx.send(BgResult::SyncDone(result));
             });
@@ -401,15 +406,38 @@ impl RemoteView {
                     let client = crate::github::GitHubClient::new();
                     crate::sync::refresh_portal(&ivaldi_dir, &mut portal_clone, &client);
                     let mut repo = crate::repo::Repo::open(&work_dir).map_err(|e| e.to_string())?;
-                    crate::sync::harvest(&client, &mut repo, &portal_clone, &names)
-                        .map(|harvested| format!("Harvested {} timeline(s)", harvested.len()))
-                        .map_err(|e| e.to_string())
+                    let harvested = crate::sync::harvest(&client, &mut repo, &portal_clone, &names)
+                        .map_err(|e| e.to_string())?;
+                    let parked: Vec<&str> = harvested
+                        .iter()
+                        .filter_map(|h| h.parked_on.as_deref())
+                        .collect();
+                    let mut message = format!("Harvested {} timeline(s)", harvested.len());
+                    if !parked.is_empty() {
+                        message.push_str(&format!(
+                            "; local seals kept, fuse {} to combine",
+                            parked.join(", ")
+                        ));
+                    }
+                    Ok(message)
                 })();
                 let _ = tx.send(BgResult::HarvestDone(result));
             });
         }
 
         Action::Consumed
+    }
+}
+
+fn sync_error_message(error: crate::sync::SyncError) -> String {
+    match error {
+        crate::sync::SyncError::Parked { timeline, files } => format!(
+            "Remote changes collide with yours in {} file(s); nothing was \
+             integrated. Open the Fuse tab and fuse '{}' to choose.",
+            files.len(),
+            timeline
+        ),
+        e => e.to_string(),
     }
 }
 
