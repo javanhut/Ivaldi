@@ -144,6 +144,7 @@ pub fn run_command(cli: Cli) {
         Commands::Recover(args) => cmd_recover(args),
         Commands::Doctor(args) => cmd_doctor(args),
         Commands::Migrate(args) => cmd_migrate(args, cli.quiet),
+        Commands::Run(args) => cmd_run(args),
     };
     if let Err(e) = result {
         exit_with_error(&e);

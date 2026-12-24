@@ -195,6 +195,26 @@ pub enum Commands {
 
     /// Upgrade an older repository format with a verified rollback snapshot
     Migrate(MigrateArgs),
+
+    /// Run the hub's pipeline locally, in a container, before you push
+    Run(RunArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct RunArgs {
+    /// Pipeline definition (the hub's `hub-ci` file). Default:
+    /// `.ivaldi/hub-ci` in this repository. Never read from the working tree.
+    #[arg(long, value_name = "FILE")]
+    pub pipeline: Option<String>,
+
+    /// Run on this sealed state (name or hash prefix) instead of the
+    /// working tree
+    #[arg(long, value_name = "SEAL")]
+    pub seal: Option<String>,
+
+    /// Print the container command and stop; nothing is started
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(clap::Args, Debug)]

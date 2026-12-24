@@ -46,8 +46,9 @@ simple version comparison:
   trees (see [filechunk.md](filechunk.md)).
 - **Format 4** — Git import keeps every tree entry under its own name:
   dotfiles are imported, and `.gitignore` stays `.gitignore` (read as an
-  ignore file alongside `.ivaldiignore`). The GitHub REST importer also keeps
-  exec bits and symlinks. No encoding changed. The bump exists so that every
+  ignore file alongside `.ivaldiignore`). Exec bits and symlinks are not part
+  of this policy: every importer keeps them in every format. No encoding
+  changed. The bump exists so that every
   seal one repository imports follows one policy: format-3 repositories keep
   the legacy policy (dotfiles other than `.gitignore` dropped, `.gitignore`
   renamed to `.ivaldiignore`), and a binary that only knows that policy

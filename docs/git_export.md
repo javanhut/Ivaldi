@@ -42,6 +42,8 @@ Modes:
 | Ivaldi entry | Git mode |
 |---|---|
 | `MODE_FILE` blob | `100644` |
+| `MODE_EXEC` blob | `100755` |
+| `MODE_SYMLINK` blob | `120000` |
 | `MODE_DIR` tree | `40000` (no leading zero — git is strict) |
 
 Submodules (`160000` gitlinks) are dropped at *import* time, so they
@@ -100,15 +102,21 @@ longer itself advertised as a tip.
 
 ## Incremental filesystem objects
 
-For every advertised commit that maps to a local leaf, export walks its current
-Merkle snapshot and records the reachable Ivaldi tree/blob hashes without
-loading blob bodies. When a new snapshot reuses one of those hashes, its body
-is omitted from the outgoing pack. Persistent BLAKE3 to Git identities in
-`.ivaldi/hash-map` supply the Git object name needed by the new tree.
+For every advertised commit that maps to a local leaf, export recomputes the
+Git tree ID of the leaf's snapshot and compares it with the commit's real tree:
+the ID recorded at import (`git.tree` metadata), or, for native seals, by
+rebuilding the commit and comparing its ID. A match proves that the server
+holds every tree and blob below that root, and only those bodies are omitted
+from the outgoing pack.
 
-Remote presence remains portal-specific: a cached identity alone never causes
-an object to be omitted. The object must also be reachable from a tip
-advertised by the portal handling this upload.
+A snapshot that does not match (an older import dropped dotfiles or modes, for
+example) proves nothing, so its objects are sent in full. That costs one larger
+upload; the uploaded seal can be rebuilt, so the next upload is incremental
+again.
+
+Remote presence is portal-specific: an ID cached in `.ivaldi/hash-map` never
+causes an object to be omitted. A cached blob ID only saves re-reading the file
+while recomputing a tree, where a wrong one makes the comparison fail.
 
 ## Topological order
 

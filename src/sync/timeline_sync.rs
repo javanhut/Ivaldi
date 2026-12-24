@@ -1597,6 +1597,13 @@ mod tests {
     /// Run `f` with a client for a mock GitHub serving
     /// [`diverged_mock_response`].
     fn with_mock_github<T>(f: impl FnOnce(&GitHubClient) -> T) -> T {
+        with_mock_responses(diverged_mock_response, f)
+    }
+
+    fn with_mock_responses<T>(
+        respond: fn(&str) -> String,
+        f: impl FnOnce(&GitHubClient) -> T,
+    ) -> T {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1618,7 +1625,7 @@ mod tests {
                             .and_then(|line| line.split_whitespace().nth(1))
                             .unwrap_or("/")
                             .to_string();
-                        let body = diverged_mock_response(&path);
+                        let body = respond(&path);
                         let status = if body.contains("unexpected mock path") {
                             "404 Not Found"
                         } else {
@@ -1643,6 +1650,71 @@ mod tests {
         done.store(true, Ordering::Release);
         server.join().unwrap();
         result
+    }
+
+    /// Repositories older than format 4 used to flatten these on sync, and the
+    /// next upload then published the loss.
+    #[cfg(unix)]
+    #[test]
+    fn sync_keeps_exec_bits_and_symlinks_in_every_repository_format() {
+        use crate::fsmerkle::{MODE_EXEC, MODE_FILE, MODE_SYMLINK};
+        use std::os::unix::fs::PermissionsExt;
+
+        fn respond(path: &str) -> String {
+            if path.contains(&format!("/git/trees/{DIVERGED_TIP_TREE}")) {
+                return format!(
+                    r#"{{"sha":"{DIVERGED_TIP_TREE}","truncated":false,"tree":[
+{{"path":"base.txt","mode":"100644","type":"blob","size":5,"sha":"{DIVERGED_BASE_BLOB}"}},
+{{"path":"bin","mode":"040000","type":"tree","sha":"{}"}},
+{{"path":"bin/run.sh","mode":"100755","type":"blob","size":10,"sha":"{DIVERGED_REMOTE_BLOB}"}},
+{{"path":"link","mode":"120000","type":"blob","size":8,"sha":"{}"}}
+]}}"#,
+                    "8".repeat(40),
+                    "7".repeat(40)
+                );
+            }
+            if path.ends_with("/bin/run.sh") {
+                return "#!/bin/sh\n".into();
+            }
+            if path.ends_with("/link") {
+                return "base.txt".into();
+            }
+            diverged_mock_response(path)
+        }
+
+        for format in [3, 4] {
+            let (dir, mut repo) = fast_forward_repo();
+            fs::write(
+                repo.ivaldi_dir.join("FORMAT"),
+                format!("format = {format}\nmin_ivaldi = 0.1.2\nfeatures =\n"),
+            )
+            .unwrap();
+            let result = with_mock_responses(respond, |client| {
+                sync_timeline(
+                    client,
+                    &mut repo,
+                    "o",
+                    "r",
+                    "main",
+                    &mut |_, _| true,
+                    false,
+                    Collisions::Refuse,
+                )
+            })
+            .unwrap();
+            assert!(result.was_fast_forward);
+
+            let head = repo.get_timeline_head("main").unwrap().unwrap();
+            let tree = repo.get_leaf(head).unwrap().unwrap().tree_root;
+            let files = FsStore::new(&repo.cas).tree_blobs(Some(tree)).unwrap();
+            assert_eq!(files["base.txt"].1, MODE_FILE);
+            assert_eq!(files["bin/run.sh"].1, MODE_EXEC, "format {format}");
+            assert_eq!(files["link"].1, MODE_SYMLINK, "format {format}");
+            let script = fs::metadata(dir.path().join("bin/run.sh")).unwrap();
+            assert_eq!(script.permissions().mode() & 0o111, 0o111);
+            assert!(dir.path().join("link").is_symlink());
+            assert!(ensure_workspace_clean(&repo, Some(head)).is_ok());
+        }
     }
 
     fn plan_push_over_remote_tip(repo: &Repo) -> crate::git_remote::PushPlan {

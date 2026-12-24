@@ -148,25 +148,8 @@ fn fetch_all(work: &Path, branch: &str) -> FetchResult {
 /// Upload `branch` to the bare repository the way `ivaldi upload` does:
 /// advertisement → `plan_push` → pack → receive-pack → record the new tip.
 fn upload(repo: &Repo, branch: &str, bare: &Path) -> Result<PushReport, String> {
-    let advertisement = Command::new("git")
-        .args(["receive-pack", "--stateless-rpc", "--advertise-refs"])
-        .arg(bare)
-        .output()
-        .unwrap();
-    assert!(advertisement.status.success());
-    let advertised = parse_discovery(&advertisement.stdout).unwrap();
     let head_idx = repo.get_timeline_head(branch).unwrap().unwrap();
-    let mapping = HashMapping::new(&repo.ivaldi_dir);
-    let plan = prepare_push(
-        repo,
-        branch,
-        head_idx,
-        &advertised.refs,
-        &mapping,
-        true,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
+    let plan = prepare(repo, branch, bare)?;
     let body = plan.body;
 
     let mut child = Command::new("git")
@@ -191,6 +174,33 @@ fn upload(repo: &Repo, branch: &str, bare: &Path) -> Result<PushReport, String> 
     let new_tip = plan.branch_tip.unwrap();
     crate::git_remote::record_pushed_tip(repo, head_idx, &new_tip);
     Ok(report)
+}
+
+/// What `ivaldi upload` would send for `branch`, given what `bare` advertises.
+fn prepare(
+    repo: &Repo,
+    branch: &str,
+    bare: &Path,
+) -> Result<crate::git_remote::PreparedPush, String> {
+    let advertisement = Command::new("git")
+        .args(["receive-pack", "--stateless-rpc", "--advertise-refs"])
+        .arg(bare)
+        .output()
+        .unwrap();
+    assert!(advertisement.status.success());
+    let advertised = parse_discovery(&advertisement.stdout).unwrap();
+    let head_idx = repo.get_timeline_head(branch).unwrap().unwrap();
+    let mapping = HashMapping::new(&repo.ivaldi_dir);
+    prepare_push(
+        repo,
+        branch,
+        head_idx,
+        &advertised.refs,
+        &mapping,
+        true,
+        false,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Seal `path = body` on the current timeline on top of its head's tree.
@@ -615,4 +625,118 @@ fn sha256_wire_round_trip_and_incremental_push() {
             .unwrap_err()
             .contains("different object format")
     );
+}
+
+/// A portal whose `main` holds an executable `bin/run.sh`, and a repository
+/// whose only seal stands for that commit the way the REST importer writes it:
+/// no committer, so the commit cannot be rebuilt. With `flattened`, the seal
+/// lost the exec bit and, like seals from before the tree was recorded, does
+/// not say which Git tree it came from.
+fn rest_imported_repo(root: &Path, flattened: bool) -> (std::path::PathBuf, Repo) {
+    use crate::fsmerkle::{FsStore, MODE_EXEC, MODE_FILE};
+
+    let work = root.join("work");
+    let bare = root.join("remote.git");
+    let local = root.join("local");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    git(&work, &["init", "-q", "-b", "main"]);
+    write(&work, "README.md", "hello\n");
+    write(&work, "bin/run.sh", "#!/bin/sh\n");
+    git(&work, &["add", "-A"]);
+    git(&work, &["update-index", "--chmod=+x", "bin/run.sh"]);
+    git(&work, &["commit", "-q", "-m", "add a script"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["config", "receive.fsckObjects", "true"]);
+
+    crate::forge::forge(&local).unwrap();
+    let mut repo = Repo::open(&local).unwrap();
+    let store = FsStore::new(&repo.cas);
+    let readme = store.put_blob(b"hello\n").unwrap().0;
+    let script = store.put_blob(b"#!/bin/sh\n").unwrap().0;
+    let script_mode = if flattened { MODE_FILE } else { MODE_EXEC };
+    let tree = store
+        .build_tree_from_entries(&BTreeMap::from([
+            ("README.md".to_string(), (readme, MODE_FILE)),
+            ("bin/run.sh".to_string(), (script, script_mode)),
+        ]))
+        .unwrap();
+    repo.cas.flush().unwrap();
+    let mut leaf = crate::leaf::Leaf::new(tree, "main", "Rest <r@example.com>", 1, "add a script");
+    crate::remote::record_imported_id(&mut leaf, &tip);
+    if !flattened {
+        let tree_id = git(&work, &["rev-parse", "HEAD^{tree}"]);
+        crate::remote::record_imported_tree(&mut leaf, &tree_id);
+    }
+    let seal = repo.commit_raw(leaf, "main").unwrap();
+    let mut mapping = HashMapping::new(&repo.ivaldi_dir);
+    mapping.insert(&tip, seal.hash);
+    for file in ["README.md", "bin/run.sh"] {
+        let blob = git(&work, &["rev-parse", &format!("HEAD:{file}")]);
+        let hash = if file == "README.md" { readme } else { script };
+        mapping.insert(&blob, hash);
+    }
+    mapping.save().unwrap();
+    (bare, repo)
+}
+
+/// Seal a change to `README.md` only, leaving every other entry as it is.
+fn seal_readme(repo: &mut Repo, body: &[u8]) {
+    let store = crate::fsmerkle::FsStore::new(&repo.cas);
+    let head = repo.get_timeline_head("main").unwrap().unwrap();
+    let tree = repo.get_leaf(head).unwrap().unwrap().tree_root;
+    let mut files = store.tree_blobs(Some(tree)).unwrap();
+    files.get_mut("README.md").unwrap().0 = store.put_blob(body).unwrap().0;
+    let tree = store.build_tree_from_entries(&files).unwrap();
+    repo.cas.flush().unwrap();
+    repo.commit(tree, "Tester <t@example.com>", "edit readme")
+        .unwrap();
+}
+
+/// The seal's `bin` is not the portal's `bin`, although the seal is mapped to
+/// the portal's commit. Leaving it out made the server reject the pack.
+#[test]
+fn upload_sends_a_folder_the_portal_only_seems_to_have() {
+    if !have_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, mut repo) = rest_imported_repo(tmp.path(), true);
+    seal_readme(&mut repo, b"changed\n");
+
+    upload(&repo, "main", &bare).unwrap();
+    git(&bare, &["fsck", "--strict"]);
+    assert_eq!(git(&bare, &["show", "main:bin/run.sh"]), "#!/bin/sh");
+
+    // The uploaded seal can be rebuilt, so from here on nothing is resent.
+    seal_readme(&mut repo, b"changed again\n");
+    assert_eq!(prepare(&repo, "main", &bare).unwrap().count, 3);
+    upload(&repo, "main", &bare).unwrap();
+}
+
+/// An exact import is proven by its recorded tree even though its commit
+/// cannot be rebuilt: only the blob, root tree and commit travel.
+#[test]
+fn upload_omits_folders_proven_by_the_recorded_tree() {
+    if !have_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, mut repo) = rest_imported_repo(tmp.path(), false);
+    seal_readme(&mut repo, b"changed\n");
+
+    assert_eq!(prepare(&repo, "main", &bare).unwrap().count, 3);
+    upload(&repo, "main", &bare).unwrap();
+    git(&bare, &["fsck", "--strict"]);
+    assert!(git(&bare, &["ls-tree", "main", "bin/"]).starts_with("100755 "));
 }

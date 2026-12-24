@@ -235,6 +235,7 @@ tradition. Common aliases are shown in parentheses.
 | `ivaldi recover [--dry-run]` | | Safely repair a repository in place (never discards data) |
 | `ivaldi doctor [--json]` | | Diagnose a repository and print recovery guidance |
 | `ivaldi migrate` | | Upgrade an older repository format (verified rollback snapshot) |
+| `ivaldi run [--seal S]` | | Run the hub's pipeline locally in a container before you push ([docs/pipeline.md](docs/pipeline.md)) |
 | `ivaldi completions <shell>` | `cmp` | Print a shell completion script |
 
 The full reference with every flag is in [`docs/cli.md`](docs/cli.md), and

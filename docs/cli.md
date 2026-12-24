@@ -48,6 +48,7 @@ Command-line interface for Ivaldi VCS, built with `clap`.
 | `prove <seal>` / `prove --check R [--root HEX]` | | Emit or verify an MMR inclusion receipt for a seal (no git equivalent) |
 | `rescue [--out dir] [--json]` | | Recover files from a damaged repository, bypassing refs and the MMR |
 | `doctor [--quick] [--json]` | | Diagnose a repository and print recovery guidance |
+| `run [--pipeline FILE] [--seal SEAL] [--dry-run]` | | Run the hub's pipeline locally in a container, on a scratch copy ([pipeline.md](pipeline.md)) |
 | `completions <shell>` | | Print a bash/zsh/fish/powershell/elvish completion script |
 | `man [--out dir]` | | Generate man pages (used by `make install-extras`) |
 

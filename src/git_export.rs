@@ -105,20 +105,22 @@ pub fn export_roots(
     export_roots_incremental(repo, roots, known_mapping, server_has_sha1, &[])
 }
 
+/// A commit the server advertised: the local leaf it maps to, and its Git ID.
+pub(crate) type RemoteTip<const N: usize> = (u64, [u8; N]);
+
 /// Translate several seals while omitting filesystem objects known to be
 /// reachable from the remote's advertised tips.
 ///
 /// Commit reachability and filesystem-object reachability are deliberately
 /// separate. `server_has_sha1` controls where history traversal stops;
-/// `remote_tree_roots` controls which tree/blob bodies may be left out of the
-/// pack. The latter is conservative: callers pass only locally verified tree
-/// roots for commits the server directly advertised.
+/// `remote_tips` controls which tree/blob bodies may be left out of the pack,
+/// and only once [`proven_remote_objects`] has checked them.
 pub(crate) fn export_roots_incremental<const N: usize>(
     repo: &Repo,
     roots: &[u64],
     known_mapping: &crate::remote::HashMapping,
     server_has_sha1: &BTreeSet<[u8; N]>,
-    remote_tree_roots: &[B3Hash],
+    remote_tips: &[RemoteTip<N>],
 ) -> Result<ExportResult<N>, ExportError> {
     let primary = *roots
         .first()
@@ -145,9 +147,9 @@ pub(crate) fn export_roots_incremental<const N: usize>(
     let identity = |leaf: &Leaf| seal_git_identity_on(leaf, known_mapping, &server_leaves);
 
     // A Git receiver already has every tree/blob reachable from each
-    // advertised commit. Build that set using Ivaldi's Merkle metadata only;
-    // blob bodies are not read, and an up-to-date timeline never needs it.
-    let mut remote_objects: Option<BTreeSet<B3Hash>> = None;
+    // advertised commit. Built on first use: an up-to-date timeline never
+    // needs it.
+    let mut remote_objects: Option<BTreeMap<B3Hash, [u8; N]>> = None;
 
     // Walk back from the roots. A seal that already has a Git identity is
     // never re-minted: it either reproduces that exact commit (and is sent,
@@ -190,7 +192,9 @@ pub(crate) fn export_roots_incremental<const N: usize>(
         // reproduce its commit; it stays a reference to the original.
         let reproduced = match parent_shas {
             Some(parents) if !leaf.meta.contains_key("git.shallow") => {
-                let remote = remote_objects_for(&mut remote_objects, &store, remote_tree_roots)?;
+                let remote = remote_objects.get_or_insert_with(|| {
+                    proven_remote_objects(repo, &store, remote_tips, &identity_mapping, &identity)
+                });
                 reproduce_commit(
                     &store,
                     &leaf,
@@ -263,7 +267,9 @@ pub(crate) fn export_roots_incremental<const N: usize>(
             .ok_or_else(|| ExportError::Other(format!("leaf {} vanished", idx)))?;
 
         // Translate the tree first — commit body needs the tree ID.
-        let remote = remote_objects_for(&mut remote_objects, &store, remote_tree_roots)?;
+        let remote = remote_objects.get_or_insert_with(|| {
+            proven_remote_objects(repo, &store, remote_tips, &identity_mapping, &identity)
+        });
         let tree_sha1 = translate_tree_incremental(
             &store,
             leaf.tree_root,
@@ -321,16 +327,117 @@ pub(crate) fn export_roots_incremental<const N: usize>(
     })
 }
 
-/// Collect Ivaldi tree/blob hashes reachable from remote-advertised snapshots.
-/// Tree nodes are read, but blob contents are intentionally not materialized.
-fn collect_remote_objects(
+/// The trees and blobs the server is proven to hold, as Ivaldi hash → Git ID.
+///
+/// A seal mapped to an advertised commit does not have to hold the same files:
+/// an import may have dropped entries or modes. So each tip's Git tree ID is
+/// recomputed from its seal and compared with the real one. Git IDs are
+/// Merkle hashes, so a matching root proves every ID below it. A tip that
+/// does not match proves nothing, and its objects are sent like any others.
+fn proven_remote_objects<const N: usize>(
+    repo: &Repo,
     store: &FsStore<'_>,
-    roots: &[B3Hash],
-) -> Result<BTreeSet<B3Hash>, ExportError> {
-    let mut known = BTreeSet::new();
-    let mut stack = roots.to_vec();
+    remote_tips: &[RemoteTip<N>],
+    mapping: &crate::remote::HashMapping,
+    identity: &dyn Fn(&Leaf) -> Option<[u8; N]>,
+) -> BTreeMap<B3Hash, [u8; N]> {
+    let mut computed = BTreeMap::new();
+    let mut proven = BTreeMap::new();
+    for &(idx, commit_id) in remote_tips {
+        let Ok(Some(leaf)) = repo.get_leaf(idx) else {
+            continue;
+        };
+        if proven.contains_key(&leaf.tree_root) {
+            continue;
+        }
+        // Leaving objects out is an optimization: a snapshot that cannot be
+        // read here is simply not proven.
+        let Ok(tree_id) = git_tree_id(store, leaf.tree_root, mapping, &mut computed) else {
+            continue;
+        };
+        if is_commit_tree(repo, &leaf, commit_id, &tree_id, identity) {
+            // Cannot fail: every tree below was just read and identified.
+            let _ = collect_identified(store, leaf.tree_root, &computed, &mut proven);
+        }
+    }
+    proven
+}
+
+/// Whether `tree_id` is the tree of the Git commit `commit_id` that `leaf`
+/// stands for: by the tree recorded at import, or by rebuilding the commit.
+fn is_commit_tree<const N: usize>(
+    repo: &Repo,
+    leaf: &Leaf,
+    commit_id: [u8; N],
+    tree_id: &[u8; N],
+    identity: &dyn Fn(&Leaf) -> Option<[u8; N]>,
+) -> bool {
+    let imported_as = crate::remote::imported_id(leaf).and_then(|id| decode_oid::<N>(id));
+    if imported_as == Some(commit_id)
+        && let Some(recorded) = leaf.meta.get("git.tree")
+    {
+        return decode_oid::<N>(recorded).as_ref() == Some(tree_id);
+    }
+    let parents: Option<Vec<[u8; N]>> = leaf
+        .all_parents()
+        .into_iter()
+        .map(|p| repo.get_leaf(p).ok().flatten().and_then(|l| identity(&l)))
+        .collect();
+    parents.is_some_and(|parents| {
+        let body = mint_git_commit_body(leaf, tree_id, &dedup_parents(parents));
+        object_digest::<N>(GitObjectKind::Commit, &body) == commit_id
+    })
+}
+
+/// Git ID of an Ivaldi tree, always computed from its entries. Blob IDs may
+/// come from `mapping`, which saves reading file contents; a wrong one there
+/// only makes the resulting tree ID match nothing.
+fn git_tree_id<const N: usize>(
+    store: &FsStore<'_>,
+    tree_hash: B3Hash,
+    mapping: &crate::remote::HashMapping,
+    computed: &mut BTreeMap<B3Hash, [u8; N]>,
+) -> Result<[u8; N], ExportError> {
+    if let Some(id) = computed.get(&tree_hash) {
+        return Ok(*id);
+    }
+    let tree = store
+        .load_tree(tree_hash)
+        .map_err(|e| ExportError::Other(e.to_string()))?;
+    let body = git_tree_body(&tree.entries, |entry| match entry.kind {
+        NodeKind::Tree => git_tree_id(store, entry.hash, mapping, computed),
+        NodeKind::Blob => {
+            if let Some(id) = computed.get(&entry.hash) {
+                return Ok(*id);
+            }
+            let id = match mapping.get_git_id(entry.hash, N * 2).and_then(decode_oid) {
+                Some(id) => id,
+                None => {
+                    let (_, content) = store
+                        .load_blob(entry.hash)
+                        .map_err(|e| ExportError::Other(e.to_string()))?;
+                    object_digest::<N>(GitObjectKind::Blob, &content)
+                }
+            };
+            computed.insert(entry.hash, id);
+            Ok(id)
+        }
+    })?;
+    let id = object_digest::<N>(GitObjectKind::Tree, &body);
+    computed.insert(tree_hash, id);
+    Ok(id)
+}
+
+/// Copy the IDs of `tree_hash` and everything below it into `out`.
+fn collect_identified<const N: usize>(
+    store: &FsStore<'_>,
+    tree_hash: B3Hash,
+    computed: &BTreeMap<B3Hash, [u8; N]>,
+    out: &mut BTreeMap<B3Hash, [u8; N]>,
+) -> Result<(), ExportError> {
+    let mut stack = vec![tree_hash];
     while let Some(tree_hash) = stack.pop() {
-        if !known.insert(tree_hash) {
+        if out.contains_key(&tree_hash) {
             continue;
         }
         let tree = store
@@ -339,13 +446,18 @@ fn collect_remote_objects(
         for entry in tree.entries {
             match entry.kind {
                 NodeKind::Blob => {
-                    known.insert(entry.hash);
+                    if let Some(id) = computed.get(&entry.hash) {
+                        out.insert(entry.hash, *id);
+                    }
                 }
                 NodeKind::Tree => stack.push(entry.hash),
             }
         }
+        if let Some(id) = computed.get(&tree_hash) {
+            out.insert(tree_hash, *id);
+        }
     }
-    Ok(known)
+    Ok(())
 }
 
 /// One ref `git-receive-pack` should be told to update.
@@ -521,17 +633,6 @@ fn dedup_parents<const N: usize>(parents: Vec<[u8; N]>) -> Vec<[u8; N]> {
     out
 }
 
-fn remote_objects_for<'a>(
-    slot: &'a mut Option<BTreeSet<B3Hash>>,
-    store: &FsStore<'_>,
-    remote_tree_roots: &[B3Hash],
-) -> Result<&'a BTreeSet<B3Hash>, ExportError> {
-    if slot.is_none() {
-        *slot = Some(collect_remote_objects(store, remote_tree_roots)?);
-    }
-    Ok(slot.as_ref().expect("filled above"))
-}
-
 /// Rebuild the commit a seal already is. When the bytes hash to `expected`,
 /// its objects join the pack and `true` is returned; otherwise nothing is
 /// kept, since sending a different commit would duplicate history.
@@ -547,7 +648,7 @@ fn reproduce_commit<const N: usize>(
     parents: &[[u8; N]],
     cache: &mut BTreeMap<B3Hash, [u8; N]>,
     objects: &mut BTreeMap<[u8; N], GitObject<N>>,
-    remote_objects: &BTreeSet<B3Hash>,
+    remote_objects: &BTreeMap<B3Hash, [u8; N]>,
     identity_mapping: &mut crate::remote::HashMapping,
 ) -> Result<bool, ExportError> {
     let mut scratch_cache = BTreeMap::new();
@@ -593,31 +694,58 @@ fn translate_tree_incremental<const N: usize>(
     known: &BTreeMap<B3Hash, [u8; N]>,
     cache: &mut BTreeMap<B3Hash, [u8; N]>,
     objects: &mut BTreeMap<[u8; N], GitObject<N>>,
-    remote_objects: &BTreeSet<B3Hash>,
+    remote_objects: &BTreeMap<B3Hash, [u8; N]>,
     identity_mapping: &mut crate::remote::HashMapping,
 ) -> Result<[u8; N], ExportError> {
     if let Some(s) = known
         .get(&tree_hash)
         .or_else(|| cache.get(&tree_hash))
+        // Proven to be on the server: neither its metadata nor any descendant
+        // content needs to be read or sent.
+        .or_else(|| remote_objects.get(&tree_hash))
         .copied()
     {
         return Ok(s);
-    }
-    // If this exact Merkle tree belongs to an advertised remote snapshot and
-    // its Git identity was computed by an earlier import/export, neither its
-    // metadata nor any descendant content needs to be read again.
-    if remote_objects.contains(&tree_hash)
-        && let Some(sha1) = identity_mapping
-            .get_git_id(tree_hash, N * 2)
-            .and_then(decode_oid)
-    {
-        cache.insert(tree_hash, sha1);
-        return Ok(sha1);
     }
     let tree = store
         .load_tree(tree_hash)
         .map_err(|e| ExportError::Other(e.to_string()))?;
 
+    let body = git_tree_body(&tree.entries, |entry| match entry.kind {
+        NodeKind::Blob => {
+            translate_blob(store, entry.hash, objects, remote_objects, identity_mapping)
+        }
+        NodeKind::Tree => translate_tree_incremental(
+            store,
+            entry.hash,
+            known,
+            cache,
+            objects,
+            remote_objects,
+            identity_mapping,
+        ),
+    })?;
+
+    let sha1 = object_digest::<N>(GitObjectKind::Tree, &body);
+    identity_mapping.insert_identity(&hex::encode(sha1), tree_hash);
+    objects.insert(
+        sha1,
+        GitObject {
+            sha1,
+            kind: GitObjectKind::Tree,
+            body,
+        },
+    );
+    cache.insert(tree_hash, sha1);
+    Ok(sha1)
+}
+
+/// Canonical Git tree body for `entries`, with each child's Git ID supplied
+/// by `child_id`.
+fn git_tree_body<const N: usize>(
+    entries: &[fsmerkle::Entry],
+    mut child_id: impl FnMut(&fsmerkle::Entry) -> Result<[u8; N], ExportError>,
+) -> Result<Vec<u8>, ExportError> {
     // Git orders tree entries by name, but compares a directory as though its
     // name carried a trailing '/'. A plain byte sort disagrees whenever a
     // directory name is a prefix of a sibling file's name — e.g. `build` (dir)
@@ -625,59 +753,27 @@ fn translate_tree_incremental<const N: usize>(
     // greater than '.' (0x2e). Emitting the wrong order produces a tree the
     // remote's receive fsck rejects with the opaque "unpack index-pack
     // failed". Sort exactly the way git's base_name_compare does.
-    let mut entries = tree.entries.clone();
-    entries.sort_by(git_tree_entry_order);
+    let mut entries: Vec<&fsmerkle::Entry> = entries.iter().collect();
+    entries.sort_by(|a, b| git_tree_entry_order(a, b));
 
     let mut body: Vec<u8> = Vec::new();
-    for entry in &entries {
-        let (mode_str, child_sha1) = match entry.kind {
-            NodeKind::Blob => {
-                // Emit the git mode that matches the stored Ivaldi mode so the
-                // round-trip preserves executable bits and symlinks (which are
-                // part of the git tree object and therefore its object ID).
-                let mode = match entry.mode {
-                    fsmerkle::MODE_EXEC => "100755",
-                    fsmerkle::MODE_SYMLINK => "120000",
-                    _ => "100644",
-                };
-                let sha =
-                    translate_blob(store, entry.hash, objects, remote_objects, identity_mapping)?;
-                (mode, sha)
-            }
-            NodeKind::Tree => {
-                let sha = translate_tree_incremental(
-                    store,
-                    entry.hash,
-                    known,
-                    cache,
-                    objects,
-                    remote_objects,
-                    identity_mapping,
-                )?;
-                ("40000", sha)
-            }
+    for entry in entries {
+        // Emit the git mode that matches the stored Ivaldi mode so the
+        // round-trip preserves executable bits and symlinks (which are
+        // part of the git tree object and therefore its object ID).
+        let mode = match (entry.kind, entry.mode) {
+            (NodeKind::Tree, _) => "40000",
+            (NodeKind::Blob, fsmerkle::MODE_EXEC) => "100755",
+            (NodeKind::Blob, fsmerkle::MODE_SYMLINK) => "120000",
+            (NodeKind::Blob, _) => "100644",
         };
-        body.extend_from_slice(mode_str.as_bytes());
+        body.extend_from_slice(mode.as_bytes());
         body.push(b' ');
         body.extend_from_slice(entry.name.as_bytes());
         body.push(0);
-        body.extend_from_slice(&child_sha1);
+        body.extend_from_slice(&child_id(entry)?);
     }
-
-    let sha1 = object_digest::<N>(GitObjectKind::Tree, &body);
-    identity_mapping.insert_identity(&hex::encode(sha1), tree_hash);
-    if !remote_objects.contains(&tree_hash) {
-        objects.insert(
-            sha1,
-            GitObject {
-                sha1,
-                kind: GitObjectKind::Tree,
-                body,
-            },
-        );
-    }
-    cache.insert(tree_hash, sha1);
-    Ok(sha1)
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -695,7 +791,7 @@ fn translate_tree(
         &BTreeMap::new(),
         cache,
         objects,
-        &BTreeSet::new(),
+        &BTreeMap::new(),
         &mut mapping,
     )
 }
@@ -704,15 +800,11 @@ fn translate_blob<const N: usize>(
     store: &FsStore<'_>,
     blob_hash: B3Hash,
     objects: &mut BTreeMap<[u8; N], GitObject<N>>,
-    remote_objects: &BTreeSet<B3Hash>,
+    remote_objects: &BTreeMap<B3Hash, [u8; N]>,
     identity_mapping: &mut crate::remote::HashMapping,
 ) -> Result<[u8; N], ExportError> {
-    if remote_objects.contains(&blob_hash)
-        && let Some(sha1) = identity_mapping
-            .get_git_id(blob_hash, N * 2)
-            .and_then(decode_oid)
-    {
-        return Ok(sha1);
+    if let Some(sha1) = remote_objects.get(&blob_hash) {
+        return Ok(*sha1);
     }
     // `load_blob` returns (BlobNode, raw_content). We want the raw content
     // for the git pack body; the Git object ID is over `blob <len>\0<content>`,
@@ -722,13 +814,11 @@ fn translate_blob<const N: usize>(
         .map_err(|e| ExportError::Other(e.to_string()))?;
     let sha1 = object_digest::<N>(GitObjectKind::Blob, &content);
     identity_mapping.insert_identity(&hex::encode(sha1), blob_hash);
-    if !remote_objects.contains(&blob_hash) {
-        objects.entry(sha1).or_insert(GitObject {
-            sha1,
-            kind: GitObjectKind::Blob,
-            body: content,
-        });
-    }
+    objects.entry(sha1).or_insert(GitObject {
+        sha1,
+        kind: GitObjectKind::Blob,
+        body: content,
+    });
     Ok(sha1)
 }
 

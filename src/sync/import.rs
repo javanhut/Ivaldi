@@ -165,12 +165,6 @@ pub(super) fn import_commit_history_into(
     let cas = FileCas::new(repo.ivaldi_dir.join("objects"))?;
     let store = FsStore::new(&cas);
     let mut hash_mapping = HashMapping::new(&repo.ivaldi_dir);
-    // Format-4 imports keep exec bits and symlinks, matching the smart-HTTP
-    // importer; older repositories keep flattening so their imports agree.
-    let keep_modes = crate::forge::read_format(&repo.ivaldi_dir)
-        .map_err(|e| SyncError::Other(e.to_string()))?
-        .version
-        >= crate::forge::VERBATIM_IMPORT_FORMAT;
 
     // --- Phase 1: ensure timeline ref + diff commits against the mapping ---
     ensure_timeline_ref(repo, local_timeline)?;
@@ -257,7 +251,6 @@ pub(super) fn import_commit_history_into(
                     tree_sha,
                     &prefetched_trees,
                     &hash_mapping,
-                    keep_modes,
                 )?;
                 tree_cache.insert(tree_sha.clone(), tree_hash);
                 tree_hash
@@ -526,7 +519,6 @@ fn find_leaf_idx_by_hash(repo: &Repo, b3: B3Hash) -> Option<u64> {
 /// Import phase 4 helper: resolve a commit's Git tree to an Ivaldi Merkle
 /// tree using only the hash mapping — pure lookups, NO blob content reads.
 /// Falls back to a live tree fetch when the pre-fetch failed.
-#[allow(clippy::too_many_arguments)]
 fn ivaldi_tree_for_commit(
     client: &GitHubClient,
     owner: &str,
@@ -535,7 +527,6 @@ fn ivaldi_tree_for_commit(
     tree_sha: &str,
     prefetched_trees: &HashMap<String, TreeResponse>,
     hash_mapping: &HashMapping,
-    keep_modes: bool,
 ) -> Result<B3Hash, SyncError> {
     use crate::fsmerkle::{MODE_EXEC, MODE_FILE, MODE_SYMLINK};
     // Look up pre-fetched tree, fall back to live fetch
@@ -553,9 +544,11 @@ fn ivaldi_tree_for_commit(
         if entry.entry_type != "blob" || crate::ignore::is_reserved(&entry.path) {
             continue;
         }
+        // Kept in every repository format, as the smart-HTTP importer does: a
+        // flattened mode would be sealed and uploaded as a real change.
         let mode = match entry.mode.as_str() {
-            "100755" if keep_modes => MODE_EXEC,
-            "120000" if keep_modes => MODE_SYMLINK,
+            "100755" => MODE_EXEC,
+            "120000" => MODE_SYMLINK,
             _ => MODE_FILE,
         };
         match hash_mapping.get_blake3(&entry.sha) {
@@ -657,6 +650,7 @@ fn build_import_leaf(
     leaf.prev_idx = prev_idx;
     leaf.merge_idxs = merge_idxs;
     crate::remote::record_imported_id(&mut leaf, &commit.sha);
+    crate::remote::record_imported_tree(&mut leaf, &commit.commit.tree.sha);
     Ok(leaf)
 }
 

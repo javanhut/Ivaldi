@@ -31,6 +31,14 @@ pub(crate) fn record_imported_id(leaf: &mut crate::leaf::Leaf, id: &str) {
     leaf.meta.insert(key.into(), id.to_owned());
 }
 
+/// Record the Git tree of the commit a seal was imported from. Not every
+/// imported commit can be rebuilt from its seal (the REST API gives no
+/// committer, signatures are not kept), so this is how upload checks that the
+/// seal's files are exactly what the server holds.
+pub(crate) fn record_imported_tree(leaf: &mut crate::leaf::Leaf, tree_id: &str) {
+    leaf.meta.insert("git.tree".into(), tree_id.to_owned());
+}
+
 /// A remote repository's metadata.
 #[derive(Debug, Clone)]
 pub struct RemoteRepo {

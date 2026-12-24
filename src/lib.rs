@@ -39,6 +39,7 @@ pub mod p2p_proto;
 pub mod pack;
 pub mod peers;
 pub mod pick;
+pub mod pipeline;
 pub mod portal;
 pub mod progress;
 pub mod proof;

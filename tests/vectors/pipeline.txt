@@ -1,0 +1,140 @@
+=== defaults
+image = rust:1.89
+run = cargo test
+--- args
+run
+--rm
+--name
+NAME
+--network
+none
+--user
+501:20
+--memory
+2g
+--cpus
+2
+--pids-limit
+512
+--cap-drop
+ALL
+--security-opt
+no-new-privileges
+-v
+/WORK:/src
+-w
+/src
+rust:1.89
+sh
+-c
+cargo test
+=== everything set
+# build
+image = alpine  # trailing comment
+run = echo hi && echo there
+network = on
+memory = 512m
+cpus = 1
+timeout = 30
+user = 1000:1000
+--- args
+run
+--rm
+--name
+NAME
+--user
+1000:1000
+--memory
+512m
+--cpus
+1
+--pids-limit
+512
+--cap-drop
+ALL
+--security-opt
+no-new-privileges
+-v
+/WORK:/src
+-w
+/src
+alpine
+sh
+-c
+echo hi && echo there
+=== root opt-out keeps the network default
+image = alpine
+run = id
+user = root
+--- args
+run
+--rm
+--name
+NAME
+--network
+none
+--memory
+2g
+--cpus
+2
+--pids-limit
+512
+--cap-drop
+ALL
+--security-opt
+no-new-privileges
+-v
+/WORK:/src
+-w
+/src
+alpine
+sh
+-c
+id
+=== only the exact word on turns the network on
+image = alpine
+run = id
+network = yes
+--- args
+run
+--rm
+--name
+NAME
+--network
+none
+--user
+501:20
+--memory
+2g
+--cpus
+2
+--pids-limit
+512
+--cap-drop
+ALL
+--security-opt
+no-new-privileges
+-v
+/WORK:/src
+-w
+/src
+alpine
+sh
+-c
+id
+=== missing image
+run = echo hi
+--- error
+missing `image`
+=== bad line
+image = alpine
+run = x
+nonsense line
+--- error
+expected `key = value`
+=== bad timeout
+image = alpine
+run = x
+timeout = soon
+--- error
+whole seconds

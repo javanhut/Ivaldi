@@ -768,15 +768,15 @@ const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
 /// Expand the server's advertised commit tips through the locally known DAG.
 ///
 /// Git advertises ref tips, not every reachable commit/object. Once an
-/// advertised SHA maps to a local leaf, all of that leaf's ancestors and its
-/// current filesystem snapshot are known to exist on the receiver. Returning
-/// both facts lets export stop at an internal fork point and omit unchanged
-/// tree/blob bodies without confusing identity with remote presence.
+/// advertised SHA maps to a local leaf, all of that leaf's ancestors are known
+/// to exist on the receiver, so export can stop at an internal fork point.
+/// The mapped `(leaf index, advertised ID)` pairs are returned too; export
+/// checks each leaf's files against the commit before omitting any of them.
 fn advertised_remote_state<const N: usize>(
     repo: &crate::repo::Repo,
     advertised: &[AdvertisedRef],
     mapping: &crate::remote::HashMapping,
-) -> Result<(BTreeSet<[u8; N]>, Vec<B3Hash>), GitRemoteError> {
+) -> Result<(BTreeSet<[u8; N]>, Vec<crate::git_export::RemoteTip<N>>), GitRemoteError> {
     let mut server_has = BTreeSet::new();
     for r in advertised
         .iter()
@@ -791,10 +791,10 @@ fn advertised_remote_state<const N: usize>(
     // many branches/tags.
     let mut leaf_by_hash = std::collections::BTreeMap::new();
     for (idx, leaf) in repo.verified_leaves() {
-        leaf_by_hash.insert(leaf.hash(), (idx, leaf.tree_root));
+        leaf_by_hash.insert(leaf.hash(), idx);
     }
 
-    let mut remote_tree_roots = BTreeSet::new();
+    let mut remote_tips = BTreeSet::new();
     let mut stack = Vec::new();
     for r in advertised
         .iter()
@@ -803,10 +803,12 @@ fn advertised_remote_state<const N: usize>(
         let Some(b3) = mapping.get_blake3(&r.id) else {
             continue;
         };
-        let Some(&(idx, tree_root)) = leaf_by_hash.get(&b3) else {
+        let Some(&idx) = leaf_by_hash.get(&b3) else {
             continue;
         };
-        remote_tree_roots.insert(tree_root);
+        if let Some(sha) = crate::git_export::decode_oid::<N>(&r.id) {
+            remote_tips.insert((idx, sha));
+        }
         stack.push(idx);
     }
 
@@ -827,7 +829,7 @@ fn advertised_remote_state<const N: usize>(
         stack.extend(leaf.all_parents());
     }
 
-    Ok((server_has, remote_tree_roots.into_iter().collect()))
+    Ok((server_has, remote_tips.into_iter().collect()))
 }
 
 pub(crate) struct PreparedPush {
@@ -945,7 +947,7 @@ pub(crate) fn plan_push<const N: usize>(
     }
     let mapping = &healed_mapping;
 
-    let (server_has, remote_tree_roots) = advertised_remote_state(repo, advertised, mapping)?;
+    let (server_has, remote_tips) = advertised_remote_state(repo, advertised, mapping)?;
 
     let tags = if include_tags {
         repo.list_tags()
@@ -968,7 +970,7 @@ pub(crate) fn plan_push<const N: usize>(
         &roots,
         mapping,
         &server_has,
-        &remote_tree_roots,
+        &remote_tips,
     )
     .map_err(|e| GitRemoteError::Protocol(format!("git export: {}", e)))?;
     let mut objects = export.objects;
@@ -2265,6 +2267,7 @@ pub fn import_fetch_result(
         // window. On retry this makes an already-landed leaf discoverable by
         // its remote identity without guessing from content or position.
         crate::remote::record_imported_id(&mut leaf, sha);
+        crate::remote::record_imported_tree(&mut leaf, &commit.tree);
         // Mark truncated ancestry in authenticated leaf metadata so a root
         // that only looks like a root is never mistaken for the real start
         // of history — by a reader, by `whereami`, or by a later deepen.
