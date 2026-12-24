@@ -194,11 +194,10 @@ fn without_a_runtime_nothing_runs_on_the_host() {
         ),
     )
     .unwrap();
-    let o = r
-        .cmd(&["run"])
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .unwrap();
+    // An empty directory, not the system ones: CI runners have a real docker
+    // in /usr/bin.
+    let empty = tempfile::tempdir().unwrap();
+    let o = r.cmd(&["run"]).env("PATH", empty.path()).output().unwrap();
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
