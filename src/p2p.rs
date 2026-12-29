@@ -39,16 +39,16 @@
 //! parent), and the `Done`/`PushDone` tip claim is checked against the
 //! leaves that actually arrived — a truncated transfer fails loudly.
 //!
-//! Crash model: each landed leaf is one atomic store transaction
-//! (`commit_raw`), so an interrupted transfer leaves a valid chain prefix
-//! under the target timeline; a fetch additionally removes its half-forged
-//! target directory on any failure, and a retried push deduplicates
-//! already-landed leaves by hash.
+//! Crash model: a push lands in one atomic store transaction once all of it
+//! has arrived, so an interrupted one leaves nothing. A fetch lands leaf by
+//! leaf (`commit_raw`) and removes its half-forged target directory on any
+//! failure.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,9 @@ const BLOB_CHUNK_DATA: usize = 4 * 1024 * 1024;
 /// ponytail: assembly buffers the object in memory, so this caps peak RAM
 /// per connection; spool to a temp file if repos ever need bigger objects.
 const MAX_WIRE_BLOB: u64 = 1024 * 1024 * 1024;
+/// Hard cap on the seal records of one push, which are held in memory until
+/// all of it has arrived. A record is a few hundred bytes.
+const MAX_PUSH_LEAF_BYTES: usize = 256 * 1024 * 1024;
 
 /// Parsed `ivaldi://` URL.
 ///
@@ -99,6 +102,8 @@ const MAX_WIRE_BLOB: u64 = 1024 * 1024 * 1024;
 /// has no ambiguity to resolve:
 /// - `hub://hub.example.com/raven/atmo`       → `atmo`, owned by `raven`
 /// - `hub://hub.example.com/raven/atmo/main`  → its timeline `main`
+///
+/// People may leave the scheme off; see [`PeerUrl::detect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerUrl {
     pub host: String,
@@ -187,9 +192,12 @@ impl PeerUrl {
         self.repo.is_some()
     }
 
-    /// Read an address a person typed: `ivaldi://…`, or the same thing with
-    /// the scheme left off — `hub.example.com/atmo/main`, `localhost/atmo`,
-    /// `10.0.0.5:9500/main`.
+    /// Read an address a person typed: `hub://…`, `ivaldi://…`, or either with
+    /// the scheme left off. How many segments follow the host says which:
+    ///
+    /// - two or more is a repository on a hub, `hub.example.com/raven/atmo`
+    ///   or `hub.example.com/raven/atmo/main`, read as `hub://`;
+    /// - none or one is a peer, `10.0.0.5:9500/main`, read as `ivaldi://`.
     ///
     /// Without the scheme, the first segment has to be unmistakably a host,
     /// because the same position holds the owner in a GitHub `owner/repo`:
@@ -228,6 +236,9 @@ impl PeerUrl {
         let explicit_port = hostport.contains(':');
         if !(is_host || explicit_port) || git_host {
             return None;
+        }
+        if raw.trim_end_matches('/').split('/').count() > 2 {
+            return Self::parse_hub(raw);
         }
         Self::parse(&format!("ivaldi://{}", raw))
     }
@@ -923,10 +934,14 @@ fn accept_one(
     );
 
     let label = peer_label(peer_store, &chan.remote_static);
-    let mut guard = repo
-        .lock()
-        .map_err(|_| P2pError::Protocol("repo mutex poisoned".into()))?;
-    serve_connection(&mut guard, &mut chan, &label)
+    serve_connection(repo, &mut chan, &label, &mut |_, _| {})
+}
+
+fn lock_repo(
+    repo: &Mutex<crate::repo::Repo>,
+) -> Result<MutexGuard<'_, crate::repo::Repo>, P2pError> {
+    repo.lock()
+        .map_err(|_| P2pError::Protocol("repo mutex poisoned".into()))
 }
 
 /// Serve one already-accepted, already-authorized connection.
@@ -940,10 +955,21 @@ fn accept_one(
 /// `sender_label` names the peer for inbound pushes, which land at
 /// `peers/<label>/<timeline>`. It is sanitized here; the caller cannot direct
 /// a push outside that namespace no matter what it passes.
+///
+/// `repo` is locked only while a request is worked on, never while waiting on
+/// the network, so a slow or stalled peer does not hold up anyone else using
+/// the repository.
+///
+/// `on_land` runs when a push moves a landing timeline, with the repository
+/// and that timeline's name. It runs under the lock the push landed under and
+/// before the sender hears it was accepted, so a host that moves another
+/// timeline in response does so before anyone can see one without the other.
+/// It must not lock `repo` itself.
 pub fn serve_connection(
-    repo: &mut crate::repo::Repo,
+    repo: &Mutex<crate::repo::Repo>,
     chan: &mut dyn MessageChannel,
     sender_label: &str,
+    on_land: &mut dyn FnMut(&mut crate::repo::Repo, &str),
 ) -> Result<(), P2pError> {
     loop {
         let req = match chan.recv() {
@@ -953,7 +979,7 @@ pub fn serve_connection(
         };
         match req {
             Message::ListTimelines => {
-                let names = repo
+                let names = lock_repo(repo)?
                     .list_timelines()
                     .map_err(|e| P2pError::Protocol(e.to_string()))?
                     .into_iter()
@@ -968,7 +994,7 @@ pub fn serve_connection(
                 serve_want(repo, chan, &timeline, &have)?;
             }
             Message::PushStart { timeline } => {
-                serve_push(repo, chan, &timeline, sender_label)?;
+                serve_push(repo, chan, &timeline, sender_label, on_land)?;
             }
             other => {
                 chan.send(&Message::Error {
@@ -1009,7 +1035,15 @@ fn verify_trees_present(
     cas: &crate::cas::FileCas,
     roots: &[B3Hash],
 ) -> Result<(), crate::cas::CasError> {
-    use crate::cas::Cas;
+    verify_objects_present(cas, &tree_objects(cas, roots)?)
+}
+
+/// Every object reachable from `roots`. Fails if a tree node is missing;
+/// file contents are only named, for [`verify_objects_present`] to check.
+fn tree_objects(
+    cas: &crate::cas::FileCas,
+    roots: &[B3Hash],
+) -> Result<BTreeSet<B3Hash>, crate::cas::CasError> {
     use crate::fsmerkle::FsStore;
 
     let store = FsStore::new(cas);
@@ -1017,12 +1051,20 @@ fn verify_trees_present(
     let mut objects: BTreeSet<B3Hash> = BTreeSet::new();
     for root in roots {
         // Walking the tree fetches every interior node, so a missing tree
-        // node fails here...
+        // node fails here.
         collect_objects_from_tree(&store, *root, &mut seen_trees, &mut objects)
             .map_err(|e| crate::cas::CasError::Io(std::io::Error::other(e.to_string())))?;
     }
-    // ...while leaf blobs are only named by the walk, never read. Check them.
-    for hash in &objects {
+    Ok(objects)
+}
+
+fn verify_objects_present(
+    cas: &crate::cas::FileCas,
+    objects: &BTreeSet<B3Hash>,
+) -> Result<(), crate::cas::CasError> {
+    use crate::cas::Cas;
+
+    for hash in objects {
         if !cas.has(*hash)? {
             return Err(crate::cas::CasError::NotFound(*hash));
         }
@@ -1041,13 +1083,12 @@ fn verify_trees_present(
 /// 8 hex chars of the pubkey (sufficiently unique in practice for two
 /// users sharing one repo).
 fn serve_push(
-    repo: &mut crate::repo::Repo,
+    repo: &Mutex<crate::repo::Repo>,
     chan: &mut dyn MessageChannel,
     timeline: &str,
     sender: &str,
+    on_land: &mut dyn FnMut(&mut crate::repo::Repo, &str),
 ) -> Result<(), P2pError> {
-    use crate::cas::FileCas;
-
     // Sanitize the caller-supplied label so it can't escape the `peers/`
     // prefix. Callers choose how a peer is named — an allowlist entry, an
     // account, anything — but never where the push lands.
@@ -1064,171 +1105,214 @@ fn serve_push(
 
     let landed_as = format!("peers/{}/{}", sender_clean, timeline);
 
-    let cas =
-        FileCas::new(repo.ivaldi_dir.join("objects")).map_err(|e| P2pError::Io(e.to_string()))?;
+    let (cas, seals_before) = {
+        let repo = lock_repo(repo)?;
+        (open_cas(&repo)?, repo.commit_count())
+    };
 
-    let mut lander = LeafLander::default();
     // Objects this transfer introduced, as opposed to ones the store
     // already held. Only these may be discarded if the push does not land.
     let mut introduced: BTreeSet<B3Hash> = BTreeSet::new();
+    let mut lander = LeafLander::default();
 
-    // The body runs in a closure so that *every* way out — an explicit
-    // rejection, a protocol error, or the peer simply vanishing mid-transfer
-    // — lands on the cleanup below. A dropped connection is the common case
-    // and the one an attacker controls.
-    let outcome = {
-        let cas = &cas;
-        let lander = &mut lander;
-        let introduced = &mut introduced;
-        (|| -> Result<bool, P2pError> {
-            let mut asm = BlobAssembler::default();
-            let claimed_head = loop {
-                match chan.recv()? {
-                    Message::PushInventory { leaves, objects } => {
-                        use crate::cas::Cas;
-                        if leaves.len() > 128 || objects.len() > 1024 {
-                            return Err(P2pError::Protocol(
-                                "push inventory exceeds batch limit".into(),
-                            ));
-                        }
-                        let mut missing_leaves = Vec::new();
-                        for wl in leaves {
-                            if !lander.recognize(repo, &wl)? {
-                                missing_leaves.push(wl.sender_idx);
-                            }
-                        }
-                        let mut missing_objects = Vec::new();
-                        for hex in objects {
-                            let hash = B3Hash::from_hex(&hex).ok_or_else(|| {
-                                P2pError::Protocol("invalid inventory object hash".into())
-                            })?;
-                            if !cas.has(hash).map_err(|e| P2pError::Io(e.to_string()))? {
-                                missing_objects.push(hex);
-                            }
-                        }
-                        chan.send(&Message::PushMissing {
-                            leaves: missing_leaves,
-                            objects: missing_objects,
-                        })?;
-                    }
-                    Message::BlobChunk {
-                        hash_hex,
-                        total_len,
-                        offset,
-                        data,
-                    } => match asm.feed(&hash_hex, total_len, offset, &data) {
-                        Ok(None) => {}
-                        Ok(Some(wb)) => {
-                            if let Some(h) = apply_blob(cas, &wb)? {
-                                introduced.insert(h);
-                            }
-                        }
-                        Err(e) => {
-                            chan.send(&Message::PushRejected {
-                                reason: e.to_string(),
-                            })?;
-                            return Ok(false);
-                        }
-                    },
-                    Message::PushBundle { leaves, blobs } => {
-                        // Write objects first (they're prerequisites for any
-                        // leaf's tree walk later). Bytes are content-addressed,
-                        // so duplicates are no-ops.
-                        for wb in blobs {
-                            if let Some(h) = apply_blob(cas, &wb)? {
-                                introduced.insert(h);
-                            }
-                        }
-                        // This bundle's objects must be durable (directory entries
-                        // included) before any leaf transaction references them.
-                        cas.flush().map_err(|e| P2pError::Io(e.to_string()))?;
-                        for wl in leaves {
-                            if let Err(e) = lander.land(repo, &landed_as, &wl) {
-                                // A bad parent reference or malformed leaf must not
-                                // poison the recipient's history: reject explicitly.
-                                // Everything landed so far is a valid prefix under
-                                // peers/<sender>/ and a retry re-lands idempotently.
-                                chan.send(&Message::PushRejected {
-                                    reason: e.to_string(),
-                                })?;
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    Message::PushDone { head_b3_hex } => {
-                        if let Err(e) = asm.finish() {
-                            chan.send(&Message::PushRejected {
-                                reason: e.to_string(),
-                            })?;
-                            return Ok(false);
-                        }
-                        break head_b3_hex;
-                    }
-                    Message::Error { message } => return Err(P2pError::Protocol(message)),
-                    other => {
-                        chan.send(&Message::PushRejected {
-                            reason: format!("unexpected message during push: {:?}", other),
-                        })?;
-                        return Ok(false);
-                    }
-                }
-            };
-
-            // The sender's claimed tip must be a leaf that actually arrived —
-            // otherwise a truncated push would be indistinguishable from a
-            // complete one.
-            let tip_idx = match lander.local_idx_for_wire_hash(&claimed_head) {
-                Some(idx) => idx,
-                None => {
-                    chan.send(&Message::PushRejected {
-                        reason: format!(
-                            "push tip {} never arrived — transfer truncated or peer misbehaving",
-                            claimed_head
-                        ),
-                    })?;
-                    return Ok(false);
-                }
-            };
-            // Every newly landed leaf must have its whole tree on disk. Rejecting
-            // here leaves the leaves in the MMR but never advances the timeline —
-            // the same "valid prefix, retry re-lands idempotently" model the bad
-            // parent path above already uses.
-            if let Err(e) = verify_trees_present(cas, lander.landed_tree_roots()) {
-                chan.send(&Message::PushRejected {
-                    reason: format!(
-                        "push references objects that never arrived ({}) —                  transfer truncated or peer misbehaving",
-                        e
-                    ),
-                })?;
-                return Ok(false);
+    // Received in full with the repository unlocked, then landed in one step.
+    let outcome =
+        receive_push(repo, chan, &cas, &mut lander, &mut introduced).and_then(|received| {
+            match received {
+                Ok(push) => land_push(repo, &cas, &mut lander, push, &landed_as, on_land),
+                Err(reason) => Ok(Err(reason)),
             }
+        });
 
-            // Re-pushing an already-known chain lands zero new leaves, so point the
-            // peers/ timeline at the (deduplicated) tip explicitly.
-            if repo
-                .get_timeline_head(&landed_as)
-                .map_err(|e| P2pError::Protocol(e.to_string()))?
-                != Some(tip_idx)
-            {
-                repo.set_timeline_head(&landed_as, tip_idx)
-                    .map_err(|e| P2pError::Io(e.to_string()))?;
-            }
+    // Every way out but landing — a rejection, a protocol error, or the peer
+    // simply vanishing mid-transfer — cleans up here. A dropped connection is
+    // the common case and the one an attacker controls.
+    if !matches!(outcome, Ok(Ok(_))) {
+        // Under the lock, and keeping whatever any seal made since this push
+        // began refers to: someone else may have sealed the same content, and
+        // their write will have found it already stored.
+        let repo = lock_repo(repo)?;
+        let sealed_since: Vec<B3Hash> = repo
+            .verified_leaves()
+            .skip(seals_before as usize)
+            .map(|(_, leaf)| leaf.tree_root)
+            .collect();
+        discard_unreachable(&cas, &introduced, &sealed_since);
+    }
 
-            chan.send(&Message::PushAccepted {
-                landed_as: landed_as.clone(),
-            })?;
+    match outcome? {
+        Ok(seals) => {
             eprintln!(
                 "received push: {} new leaf(s) landed at {}",
-                lander.leaves_landed, landed_as
+                seals, landed_as
             );
-            Ok(true)
-        })()
+            chan.send(&Message::PushAccepted { landed_as })
+        }
+        Err(reason) => chan.send(&Message::PushRejected { reason }),
+    }
+}
+
+/// A push received in full and not yet landed.
+struct ReceivedPush {
+    leaves: Vec<WireLeaf>,
+    head_b3_hex: String,
+}
+
+/// Read a push up to `PushDone`, storing its objects and holding its seals.
+/// The inner error is a reason to give the sender for refusing it.
+fn receive_push(
+    repo: &Mutex<crate::repo::Repo>,
+    chan: &mut dyn MessageChannel,
+    cas: &crate::cas::FileCas,
+    lander: &mut LeafLander,
+    introduced: &mut BTreeSet<B3Hash>,
+) -> Result<Result<ReceivedPush, String>, P2pError> {
+    use crate::cas::Cas;
+
+    let mut asm = BlobAssembler::default();
+    let mut received: Vec<WireLeaf> = Vec::new();
+    let mut leaf_bytes = 0usize;
+    loop {
+        match chan.recv()? {
+            Message::PushInventory { leaves, objects } => {
+                if leaves.len() > 128 || objects.len() > 1024 {
+                    return Err(P2pError::Protocol(
+                        "push inventory exceeds batch limit".into(),
+                    ));
+                }
+                let mut missing_leaves = Vec::new();
+                {
+                    let repo = lock_repo(repo)?;
+                    for wl in leaves {
+                        if !lander.recognize(&repo, &wl)? {
+                            missing_leaves.push(wl.sender_idx);
+                        }
+                    }
+                }
+                let mut missing_objects = Vec::new();
+                for hex in objects {
+                    let hash = B3Hash::from_hex(&hex).ok_or_else(|| {
+                        P2pError::Protocol("invalid inventory object hash".into())
+                    })?;
+                    if !cas.has(hash).map_err(|e| P2pError::Io(e.to_string()))? {
+                        missing_objects.push(hex);
+                    }
+                }
+                chan.send(&Message::PushMissing {
+                    leaves: missing_leaves,
+                    objects: missing_objects,
+                })?;
+            }
+            Message::BlobChunk {
+                hash_hex,
+                total_len,
+                offset,
+                data,
+            } => match asm.feed(&hash_hex, total_len, offset, &data) {
+                Ok(None) => {}
+                Ok(Some(wb)) => introduced.extend(apply_blob(cas, &wb)?),
+                Err(e) => return Ok(Err(e.to_string())),
+            },
+            Message::PushBundle { leaves, blobs } => {
+                // Bytes are content-addressed, so duplicates are no-ops.
+                for wb in blobs {
+                    introduced.extend(apply_blob(cas, &wb)?);
+                }
+                leaf_bytes += leaves.iter().map(|wl| wl.canonical.len()).sum::<usize>();
+                if leaf_bytes > MAX_PUSH_LEAF_BYTES {
+                    return Ok(Err("push carries too many seals at once".into()));
+                }
+                received.extend(leaves);
+            }
+            Message::PushDone { head_b3_hex } => {
+                if let Err(e) = asm.finish() {
+                    return Ok(Err(e.to_string()));
+                }
+                return Ok(Ok(ReceivedPush {
+                    leaves: received,
+                    head_b3_hex,
+                }));
+            }
+            Message::Error { message } => return Err(P2pError::Protocol(message)),
+            other => return Ok(Err(format!("unexpected message during push: {:?}", other))),
+        }
+    }
+}
+
+/// Land a received push at `landed_as`, all of it or none. Returns how many
+/// seals were new, or a reason to give the sender for refusing it.
+fn land_push(
+    repo: &Mutex<crate::repo::Repo>,
+    cas: &crate::cas::FileCas,
+    lander: &mut LeafLander,
+    push: ReceivedPush,
+    landed_as: &str,
+    on_land: &mut dyn FnMut(&mut crate::repo::Repo, &str),
+) -> Result<Result<usize, String>, P2pError> {
+    let incomplete = |e: crate::cas::CasError| {
+        format!(
+            "push references objects that never arrived ({}) — \
+             transfer truncated or peer misbehaving",
+            e
+        )
     };
 
-    if !matches!(outcome, Ok(true)) {
-        discard_unreachable(&cas, &introduced, lander.landed_tree_roots());
+    // The slow part, reading every tree and flushing the objects to disk,
+    // needs no lock: nothing refers to them yet.
+    let mut roots = Vec::with_capacity(push.leaves.len());
+    for wl in &push.leaves {
+        match crate::leaf::parse_leaf(&wl.canonical) {
+            Ok(leaf) => roots.push(leaf.tree_root),
+            Err(e) => return Ok(Err(format!("parse leaf: {}", e))),
+        }
     }
-    outcome.map(|_| ())
+    let objects = match tree_objects(cas, &roots) {
+        Ok(objects) => objects,
+        Err(e) => return Ok(Err(incomplete(e))),
+    };
+    cas.flush().map_err(|e| P2pError::Io(e.to_string()))?;
+
+    let mut repo = lock_repo(repo)?;
+    // Checked under the lock that lands them: another push being refused may
+    // have discarded an object this one was told was already here.
+    if let Err(e) = verify_objects_present(cas, &objects) {
+        return Ok(Err(incomplete(e)));
+    }
+    // A bad parent reference must not poison the recipient's history.
+    let fresh = match lander.stage(&repo, &push.leaves) {
+        Ok(fresh) => fresh,
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    // The sender's claimed tip must be a leaf that actually arrived —
+    // otherwise a truncated push would be indistinguishable from a
+    // complete one.
+    let Some(tip) = lander.local_idx_for_wire_hash(&push.head_b3_hex) else {
+        return Ok(Err(format!(
+            "push tip {} never arrived — transfer truncated or peer misbehaving",
+            push.head_b3_hex
+        )));
+    };
+
+    let head = |repo: &crate::repo::Repo| {
+        repo.get_timeline_head(landed_as)
+            .map_err(|e| P2pError::Protocol(e.to_string()))
+    };
+    let before = head(&repo)?;
+    let seals = fresh.len();
+    if seals > 0 {
+        repo.commit_batch_raw(fresh, landed_as)
+            .map_err(|e| P2pError::Io(e.to_string()))?;
+    }
+    // Re-pushing an already-known chain lands zero new leaves, so point the
+    // peers/ timeline at the (deduplicated) tip explicitly.
+    if head(&repo)? != Some(tip) {
+        repo.set_timeline_head(landed_as, tip)
+            .map_err(|e| P2pError::Io(e.to_string()))?;
+    }
+    if before != Some(tip) {
+        on_land(&mut repo, landed_as);
+    }
+    Ok(Ok(seals))
 }
 
 /// Translates wire leaves (whose `prev_idx`/`merge_idxs` are *sender-local*
@@ -1248,9 +1332,6 @@ struct LeafLander {
     /// arrived (the *landed* leaf hash differs once indices are rewritten).
     local_by_wire_hash: std::collections::BTreeMap<String, u64>,
     leaves_landed: usize,
-    /// `tree_root` of every leaf newly committed by this push. Checked for
-    /// object completeness before the push is accepted.
-    landed_tree_roots: Vec<B3Hash>,
 }
 
 impl LeafLander {
@@ -1306,6 +1387,50 @@ impl LeafLander {
         timeline: &str,
         wl: &WireLeaf,
     ) -> Result<(), P2pError> {
+        let leaf = self.translate(wl)?;
+        let hash = leaf.hash();
+        let local_idx = if let Some(idx) = self.known_index(repo, hash) {
+            idx
+        } else {
+            let result = repo
+                .commit_raw(leaf, timeline)
+                .map_err(|e| P2pError::Io(e.to_string()))?;
+            self.leaves_landed += 1;
+            result.index
+        };
+        self.record(wl, hash, local_idx);
+        Ok(())
+    }
+
+    /// Work out how `leaves` land without writing anything: the ones not here
+    /// yet, with their parents rewritten for `Repo::commit_batch_raw`, which
+    /// must be the next thing to write to `repo`.
+    fn stage(
+        &mut self,
+        repo: &crate::repo::Repo,
+        leaves: &[WireLeaf],
+    ) -> Result<Vec<crate::leaf::Leaf>, P2pError> {
+        // Seals may have been made here since the sender's inventory was
+        // answered; one landed twice would look like diverged history.
+        self.known = None;
+        let mut fresh = Vec::new();
+        for wl in leaves {
+            let leaf = self.translate(wl)?;
+            let hash = leaf.hash();
+            let local_idx = match self.known_index(repo, hash) {
+                Some(idx) => idx,
+                None => {
+                    fresh.push(leaf);
+                    repo.commit_count() + fresh.len() as u64 - 1
+                }
+            };
+            self.record(wl, hash, local_idx);
+        }
+        Ok(fresh)
+    }
+
+    /// Parse a wire leaf and rewrite its parents into local indices.
+    fn translate(&self, wl: &WireLeaf) -> Result<crate::leaf::Leaf, P2pError> {
         use crate::leaf::NO_PARENT;
 
         if wl.sender_idx == u64::MAX {
@@ -1317,8 +1442,6 @@ impl LeafLander {
         }
         let mut leaf = crate::leaf::parse_leaf(&wl.canonical)
             .map_err(|e| P2pError::Protocol(format!("parse leaf: {}", e)))?;
-        let wire_hash = hex::encode(B3Hash::digest(&wl.canonical).as_bytes());
-
         if leaf.prev_idx != NO_PARENT {
             leaf.prev_idx = self.resolve_parent(leaf.prev_idx)?;
         }
@@ -1327,26 +1450,18 @@ impl LeafLander {
             .iter()
             .map(|&m| self.resolve_parent(m))
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(leaf)
+    }
 
-        let hash = leaf.hash();
-        let local_idx = if let Some(idx) = self.known_index(repo, hash) {
-            idx
-        } else {
-            let tree_root = leaf.tree_root;
-            let result = repo
-                .commit_raw(leaf, timeline)
-                .map_err(|e| P2pError::Io(e.to_string()))?;
-            self.landed_tree_roots.push(tree_root);
-            self.leaves_landed += 1;
-            result.index
-        };
+    /// Remember that `wl`, hashing to `hash` once translated, is `local_idx`.
+    fn record(&mut self, wl: &WireLeaf, hash: B3Hash, local_idx: u64) {
         self.known
             .as_mut()
             .expect("initialized history index")
             .insert(hash, local_idx);
         self.sender_to_local.insert(wl.sender_idx, local_idx);
-        self.local_by_wire_hash.insert(wire_hash, local_idx);
-        Ok(())
+        self.local_by_wire_hash
+            .insert(B3Hash::digest(&wl.canonical).to_hex(), local_idx);
     }
 
     fn resolve_parent(&self, sender_idx: u64) -> Result<u64, P2pError> {
@@ -1393,23 +1508,15 @@ impl LeafLander {
     fn local_idx_for_wire_hash(&self, wire_hash_hex: &str) -> Option<u64> {
         self.local_by_wire_hash.get(wire_hash_hex).copied()
     }
-
-    fn landed_tree_roots(&self) -> &[B3Hash] {
-        &self.landed_tree_roots
-    }
 }
 
-/// Head of `timeline`, or `None` after telling the client why there is none.
-fn wanted_head(
-    repo: &crate::repo::Repo,
-    chan: &mut dyn MessageChannel,
-    timeline: &str,
-) -> Result<Option<u64>, P2pError> {
+/// Head of `timeline`, or what to tell the client about why there is none.
+fn wanted_head(repo: &crate::repo::Repo, timeline: &str) -> Result<Result<u64, String>, P2pError> {
     if let Some(head) = repo
         .get_timeline_head(timeline)
         .map_err(|e| P2pError::Protocol(e.to_string()))?
     {
-        return Ok(Some(head));
+        return Ok(Ok(head));
     }
     // Say so on the wire rather than dropping the connection. Bailing
     // here leaves the client reading a closed socket and reporting
@@ -1419,7 +1526,7 @@ fn wanted_head(
     let known = repo
         .list_timelines()
         .map_err(|e| P2pError::Protocol(e.to_string()))?;
-    let message = if known.is_empty() {
+    Ok(Err(if known.is_empty() {
         "this repository is empty — nothing has been sealed on it yet".to_string()
     } else {
         format!(
@@ -1431,9 +1538,53 @@ fn wanted_head(
                 .collect::<Vec<_>>()
                 .join(", ")
         )
+    }))
+}
+
+/// What a client asked for, read out of the repository so it can be sent
+/// with the repository unlocked. Seals and their objects never change once
+/// made, so it stays right however long sending takes.
+struct Wanted {
+    head_b3_hex: String,
+    leaves: LeavesByIndex,
+    /// The seals the client said it has, where the walk stopped.
+    held: LeavesByIndex,
+}
+
+/// Look up `timeline` for a client, or `None` after telling it why not.
+fn look_up(
+    repo: &Mutex<crate::repo::Repo>,
+    chan: &mut dyn MessageChannel,
+    timeline: &str,
+    have: &[String],
+) -> Result<Option<Wanted>, P2pError> {
+    let found = {
+        let repo = lock_repo(repo)?;
+        match wanted_head(&repo, timeline)? {
+            Ok(head) => {
+                let (leaves, held) =
+                    reachable_leaves(&repo, head, &have.iter().cloned().collect())?;
+                Ok(Wanted {
+                    head_b3_hex: leaves
+                        .get(&head)
+                        .or_else(|| held.get(&head))
+                        .ok_or_else(|| P2pError::Protocol("head leaf vanished".into()))?
+                        .hash()
+                        .to_hex(),
+                    leaves,
+                    held,
+                })
+            }
+            Err(message) => Err(message),
+        }
     };
-    chan.send(&Message::Error { message })?;
-    Ok(None)
+    match found {
+        Ok(wanted) => Ok(Some(wanted)),
+        Err(message) => {
+            chan.send(&Message::Error { message })?;
+            Ok(None)
+        }
+    }
 }
 
 /// Leaves reachable from `head`, oldest first, not walking past any whose hash
@@ -1470,14 +1621,10 @@ fn reachable_leaves(
 
 type LeavesByIndex = std::collections::BTreeMap<u64, crate::leaf::Leaf>;
 
-/// Send `leaves` in bounded bundles, then `Done` naming `head`'s hash.
-fn send_leaves_and_done(
-    repo: &crate::repo::Repo,
-    chan: &mut dyn MessageChannel,
-    head: u64,
-    leaves: &LeavesByIndex,
-) -> Result<(), P2pError> {
-    let wire: Vec<WireLeaf> = leaves
+/// Send the wanted seals in bounded bundles, then `Done` naming the tip.
+fn send_leaves_and_done(chan: &mut dyn MessageChannel, wanted: &Wanted) -> Result<(), P2pError> {
+    let wire: Vec<WireLeaf> = wanted
+        .leaves
         .iter()
         .map(|(&idx, leaf)| WireLeaf {
             canonical: leaf.canonical_bytes(),
@@ -1490,42 +1637,34 @@ fn send_leaves_and_done(
             blobs: Vec::new(),
         })?;
     }
-    let head_leaf = repo
-        .get_leaf(head)
-        .map_err(|e| P2pError::Protocol(e.to_string()))?
-        .ok_or_else(|| P2pError::Protocol("head leaf vanished".into()))?;
     chan.send(&Message::Done {
-        head_b3_hex: head_leaf.hash().to_hex(),
+        head_b3_hex: wanted.head_b3_hex.clone(),
     })
 }
 
 fn serve_list_seals(
-    repo: &crate::repo::Repo,
+    repo: &Mutex<crate::repo::Repo>,
     chan: &mut dyn MessageChannel,
     timeline: &str,
 ) -> Result<(), P2pError> {
-    let Some(head) = wanted_head(repo, chan, timeline)? else {
-        return Ok(());
-    };
-    let (leaves, _) = reachable_leaves(repo, head, &BTreeSet::new())?;
-    send_leaves_and_done(repo, chan, head, &leaves)
+    match look_up(repo, chan, timeline, &[])? {
+        Some(wanted) => send_leaves_and_done(chan, &wanted),
+        None => Ok(()),
+    }
 }
 
 fn serve_want(
-    repo: &mut crate::repo::Repo,
+    repo: &Mutex<crate::repo::Repo>,
     chan: &mut dyn MessageChannel,
     timeline: &str,
     have: &[String],
 ) -> Result<(), P2pError> {
-    let Some(head) = wanted_head(repo, chan, timeline)? else {
+    let Some(wanted) = look_up(repo, chan, timeline, have)? else {
         return Ok(());
     };
-    let (leaves, held) = reachable_leaves(repo, head, &have.iter().cloned().collect())?;
 
-    use crate::cas::FileCas;
     use crate::fsmerkle::FsStore;
-    let cas = FileCas::new(repo.ivaldi_dir.join("objects"))
-        .map_err(|e| P2pError::Protocol(e.to_string()))?;
+    let cas = open_cas(&*lock_repo(repo)?)?;
     let store = FsStore::new(&cas);
 
     // We need to ship every CAS object the receiver will need to
@@ -1543,14 +1682,14 @@ fn serve_want(
     };
     // A client that has a seal has its files, so one new seal costs the files
     // it changed, not the whole tree.
-    let held_objects = collect(&held)?;
-    let mut objects = collect(&leaves)?;
+    let held_objects = collect(&wanted.held)?;
+    let mut objects = collect(&wanted.leaves)?;
     objects.retain(|hash| !held_objects.contains(hash));
 
     // Objects first, then leaves: the receiver lands each leaf durably as it
     // arrives, so every tree/blob a leaf references must already be present.
     send_objects(chan, &cas, &objects, false)?;
-    send_leaves_and_done(repo, chan, head, &leaves)
+    send_leaves_and_done(chan, &wanted)
 }
 
 /// Collect every CAS object hash reachable from `tree_hash` — blob hashes
@@ -2091,9 +2230,9 @@ fn apply_blob(cas: &crate::cas::FileCas, wb: &WireBlob) -> Result<Option<B3Hash>
 ///
 /// 1. Only objects that did **not** exist before this push are candidates, so
 ///    content shared with existing history is never touched.
-/// 2. Anything reachable from a leaf that did land is kept. Rejected pushes
-///    leave their landed leaves in the append-only MMR as a valid prefix;
-///    stripping their objects would manufacture exactly the unmaterializable
+/// 2. Anything reachable from `landed_roots`, the seals made since the push
+///    began, is kept. Whoever made them may have found these objects already
+///    stored; stripping them would manufacture exactly the unmaterializable
 ///    history `verify_trees_present` exists to refuse.
 ///
 /// The walk is best-effort. A tree node that never arrived cannot be read, so
@@ -2629,21 +2768,32 @@ mod tests {
 
     #[test]
     fn detect_reads_a_hub_address_without_the_scheme() {
-        let u = PeerUrl::detect("ivaldihub.com/ProjectUltron/main").unwrap();
-        assert_eq!(u.host, "ivaldihub.com");
-        assert_eq!(u.port, DEFAULT_PORT);
-        assert_eq!(u.repo.as_deref(), Some("ProjectUltron"));
-        assert_eq!(u.timeline.as_deref(), Some("main"));
+        // Two segments or more: whose repository, which one, which timeline.
+        for (bare, timeline) in [
+            ("www.ivaldihub.com/javanhut/Gladius", None),
+            ("www.ivaldihub.com/javanhut/Gladius/", None),
+            ("www.ivaldihub.com/javanhut/Gladius/main", Some("main")),
+            (
+                "localhost:9500/javanhut/Gladius/release/1.0",
+                Some("release/1.0"),
+            ),
+        ] {
+            let u = PeerUrl::detect(bare).unwrap();
+            assert_eq!(u.owner.as_deref(), Some("javanhut"), "{bare}");
+            assert_eq!(u.repo.as_deref(), Some("Gladius"), "{bare}");
+            assert_eq!(u.timeline.as_deref(), timeline, "{bare}");
+            assert_eq!(u.default_dir(), "Gladius");
+            assert_eq!(PeerUrl::parse(&format!("hub://{bare}")), Some(u), "{bare}");
+        }
+        assert_eq!(PeerUrl::detect("ivaldihub.com//Gladius"), None);
+        assert_eq!(PeerUrl::detect("ivaldihub.com/javanhut/Gladius/../x"), None);
 
-        // Same meaning as with the scheme, segment for segment.
+        // Fewer: a peer, meaning what it means with the scheme.
         for bare in [
             "ivaldihub.com",
             "ivaldihub.com/main",
             "ivaldihub.com/atmo/",
-            "hub.example.org:9500/atmo/main",
-            "localhost/testRepo/main",
             "localhost:9418",
-            "10.0.0.5/atmo/main",
             "LOCALHOST/main",
         ] {
             assert!(PeerUrl::detect(bare).is_some(), "{bare} should be detected");
@@ -2720,8 +2870,8 @@ mod tests {
     fn a_clone_is_named_for_the_repo_not_the_timeline_path() {
         let dir = |u: &str| PeerUrl::detect(u).unwrap().default_dir();
         // A hub repo: its name, whatever timeline was asked for.
-        assert_eq!(dir("hub.io/testRepo/peers/Myself/main"), "testRepo");
-        assert_eq!(dir("hub.io/ProjectUltron/main"), "ProjectUltron");
+        assert_eq!(dir("hub.io/me/testRepo/peers/Myself/main"), "testRepo");
+        assert_eq!(dir("hub.io/me/ProjectUltron"), "ProjectUltron");
         assert_eq!(dir("hub.io/ProjectUltron/"), "ProjectUltron");
         // A single-repo peer (one path segment): the timeline, as before.
         assert_eq!(dir("ivaldi://peer.lan/main"), "main");
@@ -2734,7 +2884,8 @@ mod tests {
     #[test]
     fn a_detected_address_round_trips_through_its_canonical_url() {
         for bare in [
-            "ivaldihub.com/ProjectUltron/main",
+            "ivaldihub.com/javanhut/ProjectUltron",
+            "ivaldihub.com/javanhut/ProjectUltron/main",
             "localhost:9500/atmo/",
             "10.0.0.5/main",
             "hub.io",
@@ -3824,7 +3975,7 @@ mod tests {
     #[test]
     fn a_missing_timeline_is_answered_not_hung_up_on() {
         let empty_dir = tempfile::tempdir().unwrap();
-        let mut empty = seeded_repo(empty_dir.path(), false);
+        let empty = Mutex::new(seeded_repo(empty_dir.path(), false));
         let mut chan = MemChannel {
             inbox: std::collections::VecDeque::from([Message::WantTimeline {
                 timeline: "main".into(),
@@ -3832,7 +3983,7 @@ mod tests {
             }]),
             outbox: Vec::new(),
         };
-        serve_connection(&mut empty, &mut chan, "tester").unwrap();
+        serve_connection(&empty, &mut chan, "tester", &mut |_, _| {}).unwrap();
         match chan.outbox.as_slice() {
             [Message::Error { message }] => assert!(
                 message.contains("empty"),
@@ -3843,7 +3994,7 @@ mod tests {
 
         // With timelines present, the error names what is actually there.
         let seeded_dir = tempfile::tempdir().unwrap();
-        let mut seeded = seeded_repo(seeded_dir.path(), true);
+        let seeded = Mutex::new(seeded_repo(seeded_dir.path(), true));
         let mut chan = MemChannel {
             inbox: std::collections::VecDeque::from([Message::WantTimeline {
                 timeline: "nosuch".into(),
@@ -3851,7 +4002,7 @@ mod tests {
             }]),
             outbox: Vec::new(),
         };
-        serve_connection(&mut seeded, &mut chan, "tester").unwrap();
+        serve_connection(&seeded, &mut chan, "tester", &mut |_, _| {}).unwrap();
         match chan.outbox.as_slice() {
             [Message::Error { message }] => {
                 assert!(message.contains("nosuch"), "{message}");
@@ -3862,6 +4013,185 @@ mod tests {
             }
             other => panic!("expected one Error, got {other:?}"),
         }
+    }
+
+    /// Runs `step` with the number of messages left each time the server
+    /// touches the network, sending or receiving.
+    struct WatchedChannel<F: FnMut(usize)> {
+        inner: MemChannel,
+        step: F,
+    }
+    impl<F: FnMut(usize)> MessageChannel for WatchedChannel<F> {
+        fn send(&mut self, msg: &Message) -> Result<(), P2pError> {
+            (self.step)(self.inner.inbox.len());
+            self.inner.send(msg)
+        }
+        fn recv(&mut self) -> Result<Message, P2pError> {
+            (self.step)(self.inner.inbox.len());
+            self.inner.recv()
+        }
+    }
+    fn watched<F: FnMut(usize)>(inbox: Vec<Message>, step: F) -> WatchedChannel<F> {
+        WatchedChannel {
+            inner: MemChannel {
+                inbox: inbox.into(),
+                outbox: Vec::new(),
+            },
+            step,
+        }
+    }
+
+    /// Every message a client sends to push `repo`'s `main` in full.
+    fn push_messages(repo: &crate::repo::Repo) -> Vec<Message> {
+        use crate::cas::Cas;
+        let head = repo.get_timeline_head("main").unwrap().unwrap();
+        let (leaves, _) = reachable_leaves(repo, head, &BTreeSet::new()).unwrap();
+        let cas = open_cas(repo).unwrap();
+        let roots: Vec<B3Hash> = leaves.values().map(|l| l.tree_root).collect();
+        let blobs = tree_objects(&cas, &roots)
+            .unwrap()
+            .into_iter()
+            .map(|h| WireBlob {
+                hash_hex: h.to_hex(),
+                data: cas.get(h).unwrap(),
+            })
+            .collect();
+        vec![
+            Message::PushStart {
+                timeline: "main".into(),
+            },
+            Message::PushBundle {
+                leaves: Vec::new(),
+                blobs,
+            },
+            Message::PushBundle {
+                leaves: leaves
+                    .iter()
+                    .map(|(&sender_idx, leaf)| WireLeaf {
+                        canonical: leaf.canonical_bytes(),
+                        sender_idx,
+                    })
+                    .collect(),
+                blobs: Vec::new(),
+            },
+            Message::PushDone {
+                head_b3_hex: leaves[&head].hash().to_hex(),
+            },
+        ]
+    }
+
+    /// A slow or stalled peer must not keep anyone else out of the
+    /// repository: whenever the server is on the network, it is unlocked.
+    #[test]
+    fn the_repository_is_never_locked_while_on_the_network() {
+        let (from_dir, to_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let from = seeded_repo(from_dir.path(), true);
+        let to = Mutex::new(seeded_repo(to_dir.path(), false));
+
+        let mut inbox = push_messages(&from);
+        inbox.extend([
+            Message::ListTimelines,
+            Message::ListSeals {
+                timeline: "peers/me/main".into(),
+            },
+            Message::WantTimeline {
+                timeline: "peers/me/main".into(),
+                have: vec![],
+            },
+            Message::WantTimeline {
+                timeline: "nosuch".into(),
+                have: vec![],
+            },
+        ]);
+        let mut chan = watched(inbox, |_| {
+            assert!(to.try_lock().is_ok(), "locked while on the network");
+        });
+        let mut landings = Vec::new();
+        serve_connection(&to, &mut chan, "me", &mut |repo, landed| {
+            // The head is already where the push put it.
+            landings.push((landed.to_string(), repo.get_timeline_head(landed).unwrap()));
+        })
+        .unwrap();
+        assert!(matches!(chan.inner.outbox[0], Message::PushAccepted { .. }));
+        assert_eq!(landings, [("peers/me/main".to_string(), Some(0))]);
+        assert!(matches!(
+            chan.inner.outbox.last(),
+            Some(Message::Error { .. })
+        ));
+    }
+
+    /// A push that dies partway leaves nothing behind, except what someone
+    /// else sealed in the meantime out of the same content.
+    #[test]
+    fn a_dropped_push_leaves_nothing_but_what_others_sealed() {
+        use crate::cas::Cas;
+        for sealed_meanwhile in [false, true] {
+            let (from_dir, to_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let from = seeded_repo(from_dir.path(), true);
+            let to = Mutex::new(seeded_repo(to_dir.path(), false));
+            let tree = from.get_leaf(0).unwrap().unwrap().tree_root;
+
+            // Everything but `PushDone`, then the peer hangs up.
+            let mut inbox = push_messages(&from);
+            inbox.pop();
+            let mut chan = watched(inbox, |left| {
+                let mut repo = to.lock().unwrap();
+                if left == 0 && sealed_meanwhile && repo.commit_count() == 0 {
+                    repo.commit(tree, "other <o@x>", "same files").unwrap();
+                }
+            });
+            let mut landed = false;
+            let served = serve_connection(&to, &mut chan, "me", &mut |_, _| landed = true);
+            assert!(served.is_err());
+            assert!(!landed);
+
+            let repo = to.lock().unwrap();
+            assert_eq!(repo.get_timeline_head("peers/me/main").unwrap(), None);
+            let cas = open_cas(&repo).unwrap();
+            assert_eq!(cas.has(tree).unwrap(), sealed_meanwhile);
+            if sealed_meanwhile {
+                verify_trees_present(&cas, &[tree]).expect("the other seal is intact");
+            }
+        }
+    }
+
+    /// Seals that arrived by another route while a push was under way are
+    /// recognised when it lands, not landed a second time.
+    #[test]
+    fn a_push_recognises_seals_that_landed_while_it_was_sent() {
+        let (from_dir, to_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let from = seeded_repo(from_dir.path(), true);
+        let to = Mutex::new(seeded_repo(to_dir.path(), false));
+        let inventory = {
+            let leaf = from.get_leaf(0).unwrap().unwrap();
+            Message::PushInventory {
+                leaves: vec![WireLeaf {
+                    canonical: leaf.canonical_bytes(),
+                    sender_idx: 0,
+                }],
+                objects: Vec::new(),
+            }
+        };
+        let mut inbox = push_messages(&from);
+        inbox.insert(1, inventory);
+        let mut nested = false;
+        let mut chan = watched(inbox, |left| {
+            // With only `PushDone` to come, someone else pushes the same.
+            if left == 1 && !nested {
+                nested = true;
+                let mut other = MemChannel {
+                    inbox: push_messages(&from).into(),
+                    outbox: Vec::new(),
+                };
+                serve_connection(&to, &mut other, "other", &mut |_, _| {}).unwrap();
+            }
+        });
+        serve_connection(&to, &mut chan, "me", &mut |_, _| {}).unwrap();
+
+        let repo = to.lock().unwrap();
+        assert_eq!(repo.commit_count(), 1);
+        assert_eq!(repo.get_timeline_head("peers/me/main").unwrap(), Some(0));
+        assert_eq!(repo.get_timeline_head("peers/other/main").unwrap(), Some(0));
     }
 
     /// The protocol must run over a carrier that is neither TCP nor Noise.
@@ -3889,12 +4219,12 @@ mod tests {
             repo.commit(tree, "tester <t@x>", "seed").unwrap();
         }
 
-        let mut repo = crate::repo::Repo::open(dir.path()).unwrap();
+        let repo = Mutex::new(crate::repo::Repo::open(dir.path()).unwrap());
         let mut chan = MemChannel {
             inbox: std::collections::VecDeque::from([Message::ListTimelines]),
             outbox: Vec::new(),
         };
-        serve_connection(&mut repo, &mut chan, "tester").unwrap();
+        serve_connection(&repo, &mut chan, "tester", &mut |_, _| {}).unwrap();
 
         match chan.outbox.as_slice() {
             [Message::Timelines { names }] => {

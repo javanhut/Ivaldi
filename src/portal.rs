@@ -536,18 +536,20 @@ mod tests {
 
     #[test]
     fn a_portal_to_a_hub_needs_no_scheme() {
-        let bare = Portal::parse("ivaldihub.com/ProjectUltron/main").unwrap();
-        let full = Portal::parse("ivaldi://ivaldihub.com:9418/ProjectUltron/main").unwrap();
+        let bare = Portal::parse("ivaldihub.com/javanhut/ProjectUltron").unwrap();
+        let full = Portal::parse("hub://ivaldihub.com/javanhut/ProjectUltron").unwrap();
         // The same portal either way: same name, same transport target.
-        assert_eq!(bare.to_string_repr(), "peer/ivaldihub.com:9418");
-        assert_eq!(bare.to_string_repr(), full.to_string_repr());
+        assert_eq!(bare, full);
         assert_eq!(
-            bare.base_url.as_deref(),
-            Some("ivaldi://ivaldihub.com:9418/ProjectUltron/main")
+            bare.to_string_repr(),
+            "ivaldihub.com/javanhut/ProjectUltron"
         );
         match bare.transport() {
-            Transport::Peer(p) => assert_eq!(p.repo.as_deref(), Some("ProjectUltron")),
-            _ => panic!("a bare hub address must use the ivaldi:// transport"),
+            Transport::Peer(p) => {
+                assert_eq!(p.owner.as_deref(), Some("javanhut"));
+                assert_eq!(p.repo.as_deref(), Some("ProjectUltron"));
+            }
+            _ => panic!("a bare hub address must use Ivaldi's own transport"),
         }
         // GitHub shorthand is untouched.
         assert!(matches!(

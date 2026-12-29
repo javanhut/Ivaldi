@@ -16,6 +16,11 @@ hub://<address>[:port]/<owner>/<repo>[/<timeline>]
 The port defaults to 9418. The timeline matters only to `download`; every other
 command works on the timeline you name or have checked out.
 
+`hub://` can be left off: `hub.example.com/raven/atmo` is the same address. Any
+address that starts with a host and has two or more segments after it is read
+this way. (Before, `hub.example.com/atmo/main` meant the timeline `main` of
+`atmo`. It now means `main`, owned by `atmo`.)
+
 `ivaldi://hub.example.com/atmo/main` still works, but says nothing about the
 owner, and every portal to that hub gets the same name. Prefer `hub://`.
 
@@ -86,8 +91,14 @@ built with an Ivaldi that lacks it still works, with these differences:
 
 ## For hub implementers
 
-`p2p::serve_connection` answers `ListSeals` without any change to the host. The
-owner from a `hub://` address arrives as `Channel::remote_owner`. It is empty
+`p2p::serve_connection` answers `ListSeals` without any change to the host. It
+takes the repository's mutex and holds it only while working on a request, never
+while waiting on the network, so other users of the repository are not held up
+by a slow transfer. A push lands in one step once all of it has arrived. To move
+another timeline in response, do it in the `on_land` callback: it runs under the
+same lock, before the sender hears the push was accepted.
+
+The owner from a `hub://` address arrives as `Channel::remote_owner`. It is empty
 for clients that did not give one. Ivaldi does not check it, because ownership
 is the host's to know: **a hub that ignores it will open `alice`'s repository
 for `hub://…/bob/atmo`** if the client's key may reach it. Treat a mismatch

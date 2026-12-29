@@ -360,8 +360,8 @@ mod tests {
     }
 
     /// A hub holding one repository, `raven/atmo`. Pushes land the way
-    /// IvaldiHub lands them: filed by the protocol, then the named timeline is
-    /// moved forward once the connection ends.
+    /// IvaldiHub lands them: filed by the protocol, and the named timeline is
+    /// moved forward in the same step.
     struct Hub {
         dir: tempfile::TempDir,
         repo: Arc<Mutex<Repo>>,
@@ -403,19 +403,16 @@ mod tests {
                     let _ = chan.recv();
                     continue;
                 }
-                let mut repo = served.lock().unwrap();
                 let mut tap = Tap {
                     chan: &mut chan,
                     objects_sent: &sent,
                 };
-                let _ = serve_connection(&mut repo, &mut tap, "me");
-                if !moves.load(Ordering::SeqCst) {
-                    continue;
-                }
-                for (name, tip) in repo.list_timelines().unwrap() {
-                    let Some(timeline) = name.strip_prefix("peers/me/") else {
-                        continue;
-                    };
+                let _ = serve_connection(&served, &mut tap, "me", &mut |repo, landed| {
+                    if !moves.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let timeline = landed.strip_prefix("peers/me/").unwrap();
+                    let tip = repo.get_timeline_head(landed).unwrap().unwrap();
                     let forward = match repo.get_timeline_head(timeline).unwrap() {
                         Some(head) => repo.is_ancestor(head, tip).unwrap(),
                         None => true,
@@ -423,7 +420,7 @@ mod tests {
                     if forward {
                         repo.set_timeline_head(timeline, tip).unwrap();
                     }
-                }
+                });
             }
         });
         Hub {
